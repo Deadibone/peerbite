@@ -1,0 +1,3771 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>PeerBite — Serverless WebRTC Restaurant POS & Ordering</title>
+
+  <!-- Fonts: Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
+          },
+          colors: {
+            brand: {
+              50: '#fff7ed',
+              100: '#ffedd5',
+              200: '#fed7aa',
+              300: '#fdba74',
+              400: '#fb923c',
+              500: '#f97316',
+              600: '#ea580c',
+              700: '#c2410c',
+              800: '#9a3412',
+              900: '#7c2d12',
+            }
+          }
+        }
+      }
+    };
+  </script>
+
+  <!-- PeerJS CDN (WebRTC Data Channels) -->
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+
+  <!-- QRCode.js CDN (Scannable QR Code Generator) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+
+  <style>
+    /* Base typography & smooth scrolling */
+    html, body {
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      -webkit-tap-highlight-color: transparent;
+      background-color: #f8fafc;
+      color: #0f172a;
+    }
+
+    /* Hide scrollbar for horizontal category pills while keeping scrollability */
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+
+    /* Subtle animations for toasts, drawers, and live status pulses */
+    @keyframes slideUp {
+      from { transform: translateY(100%); opacity: 0.4; }
+      to { transform: translateY(0); opacity: 1; }
+    }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: scale(0.97); }
+      to { opacity: 1; transform: scale(1); }
+    }
+    @keyframes toastIn {
+      from { opacity: 0; transform: translateY(-12px) scale(0.96); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    .animate-slide-up { animation: slideUp 0.24s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
+    .animate-fade-in { animation: fadeIn 0.2s ease-out forwards; }
+    .animate-toast-in { animation: toastIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
+
+    /* QR Code container centering */
+    #qr-code-container img,
+    #qr-code-container canvas {
+      margin: 0 auto;
+      border-radius: 0.5rem;
+    }
+
+    /* Dedicated Print Media Styling for Printable QR Table Poster */
+    #print-area {
+      display: none;
+    }
+    @media print {
+      body * {
+        visibility: hidden;
+      }
+      #print-area, #print-area * {
+        visibility: visible;
+      }
+      #print-area {
+        display: flex !important;
+        position: fixed;
+        inset: 0;
+        background: #ffffff;
+        align-items: center;
+        justify-content: center;
+        padding: 2rem;
+      }
+    }
+  </style>
+</head>
+<body class="min-h-screen bg-slate-50 text-slate-900 antialiased selection:bg-brand-100 selection:text-brand-900">
+
+  <!-- Main Single-Page Application Mount -->
+  <div id="app" class="min-h-screen flex flex-col"></div>
+
+  <!-- Dedicated Printable QR Poster Container (Hidden on screen, shown on window.print()) -->
+  <div id="print-area"></div>
+
+  <!-- Global Toast Container -->
+  <div id="toast-container" class="fixed top-4 right-4 left-4 sm:left-auto sm:w-96 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+  <!-- Global Custom Modal Container (Replaces alert/confirm & renders forms) -->
+  <div id="modal-root" class="fixed inset-0 z-50 hidden"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      /* ============================================================================
+         1. CONFIGURATION, CONSTANTS & DEFAULT SEED DATA
+         ============================================================================ */
+
+      const STORAGE_KEY = 'peerbite_restaurant_pos_v1';
+      const CUSTOMER_SESSION_PREFIX = 'peerbite_customer_session_v1_';
+
+      // Explicit WebRTC ICE Configuration using Cloudflare's STUN server
+      const PEER_CONFIG = {
+        debug: 1,
+        config: {
+          iceServers: [
+            { urls: 'stun:stun.cloudflare.com:3478' },
+            { urls: 'stun:stun.l.google.com:19302' }
+          ]
+        }
+      };
+
+      const ORDER_STATUSES = ['Pending', 'Preparing', 'Ready', 'Completed'];
+
+      const STATUS_META = {
+        Pending: {
+          label: 'Pending',
+          badge: 'bg-amber-100 text-amber-800 border-amber-200',
+          dot: 'bg-amber-500',
+          next: 'Preparing',
+          nextBtnLabel: 'Start Preparing',
+          nextBtnClass: 'bg-blue-600 hover:bg-blue-700 text-white',
+          customerTitle: 'Order Received',
+          customerDesc: 'Sent directly to the kitchen. Waiting for chef confirmation.'
+        },
+        Preparing: {
+          label: 'Preparing',
+          badge: 'bg-blue-100 text-blue-800 border-blue-200',
+          dot: 'bg-blue-500',
+          next: 'Ready',
+          nextBtnLabel: 'Mark Ready',
+          nextBtnClass: 'bg-emerald-600 hover:bg-emerald-700 text-white',
+          customerTitle: 'Being Prepared',
+          customerDesc: 'The kitchen is freshly preparing your order right now.'
+        },
+        Ready: {
+          label: 'Ready',
+          badge: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+          dot: 'bg-emerald-500',
+          next: 'Completed',
+          nextBtnLabel: 'Complete Order',
+          nextBtnClass: 'bg-slate-800 hover:bg-slate-900 text-white',
+          customerTitle: 'Ready to Serve!',
+          customerDesc: 'Your order is hot and ready. Our team is bringing it over!'
+        },
+        Completed: {
+          label: 'Completed',
+          badge: 'bg-slate-100 text-slate-700 border-slate-200',
+          dot: 'bg-slate-400',
+          next: null,
+          nextBtnLabel: null,
+          nextBtnClass: '',
+          customerTitle: 'Completed',
+          customerDesc: 'Thank you for dining with us! Hope you enjoyed your meal.'
+        }
+      };
+
+      /**
+       * Creates an initial, ready-to-use restaurant shop state when no data
+       * exists in localStorage yet.
+       */
+      function createDefaultShopState(customId) {
+        const id = customId || generateRestaurantId();
+        return {
+          version: 1,
+          shop: {
+            id: id,
+            name: 'Bistro Nova',
+            description: 'Wood-fired artisan plates, crisp salads, and house-crafted drinks.',
+            logo: '',
+            tableCount: 12,
+            currency: '$'
+          },
+          categories: [
+            { id: 'cat_starters', name: 'Starters' },
+            { id: 'cat_mains', name: 'Mains' },
+            { id: 'cat_drinks', name: 'Drinks' },
+            { id: 'cat_desserts', name: 'Desserts' }
+          ],
+          items: [
+            {
+              id: 'item_1',
+              categoryId: 'cat_starters',
+              name: 'Truffle Parmesan Fries',
+              description: 'Hand-cut crispy fries tossed in black truffle oil, aged parmesan, and fresh parsley.',
+              price: 8.50,
+              imageUrl: 'https://placehold.co/400x300/fff7ed/ea580c?text=Truffle+Fries',
+              available: true
+            },
+            {
+              id: 'item_2',
+              categoryId: 'cat_starters',
+              name: 'Burrata & Heirloom Tomato',
+              description: 'Creamy Puglia burrata with roasted cherry tomatoes, basil pesto, and grilled sourdough.',
+              price: 13.00,
+              imageUrl: 'https://placehold.co/400x300/fef2f2/dc2626?text=Burrata+Plate',
+              available: true
+            },
+            {
+              id: 'item_3',
+              categoryId: 'cat_mains',
+              name: 'Wood-Fired Margherita',
+              description: 'San Marzano tomatoes, fior di latte mozzarella, fresh sweet basil, and extra virgin olive oil.',
+              price: 16.50,
+              imageUrl: 'https://placehold.co/400x300/fffbeb/d97706?text=Margherita+Pizza',
+              available: true
+            },
+            {
+              id: 'item_4',
+              categoryId: 'cat_mains',
+              name: 'Smoked Wagyu Smash Burger',
+              description: 'Double seared wagyu patties, aged cheddar, caramelized shallots, and house sauce on brioche.',
+              price: 19.00,
+              imageUrl: 'https://placehold.co/400x300/f8fafc/334155?text=Wagyu+Burger',
+              available: true
+            },
+            {
+              id: 'item_5',
+              categoryId: 'cat_drinks',
+              name: 'Yuzu Ginger Fizz',
+              description: 'Sparkling house-brewed ginger beer with bright Japanese yuzu citrus and mint.',
+              price: 6.00,
+              imageUrl: 'https://placehold.co/400x300/fefce8/ca8a04?text=Yuzu+Fizz',
+              available: true
+            },
+            {
+              id: 'item_6',
+              categoryId: 'cat_desserts',
+              name: 'Burnt Basque Cheesecake',
+              description: 'Caramelized crust with a velvety custard center, served with macerated berries.',
+              price: 9.50,
+              imageUrl: 'https://placehold.co/400x300/fdf2f8/be185d?text=Basque+Cheesecake',
+              available: true
+            }
+          ],
+          orders: [],
+          orderCounter: 1001
+        };
+      }
+
+      /* ============================================================================
+         2. UTILITY FUNCTIONS (SECURITY, FORMATTING, AUDIO, CLIPBOARD, IMAGES)
+         ============================================================================ */
+
+      /** Safely escapes HTML characters to prevent XSS from peer or user input */
+      function escapeHtml(str) {
+        if (str === null || str === undefined) return '';
+        return String(str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      /** Generates a PeerJS-safe unique Restaurant ID (e.g. pb-k7x9m2p4) */
+      function generateRestaurantId() {
+        const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+        let out = 'pb-';
+        for (let i = 0; i < 8; i++) {
+          out += chars.charAt(Math.floor(Math.random() * chars.length));
+        }
+        return out;
+      }
+
+      /** Generates a short unique ID for categories/items/orders */
+      function generateId(prefix) {
+        return prefix + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+      }
+
+      /** Validates a PeerJS Restaurant ID format */
+      function isValidRestaurantId(id) {
+        return typeof id === 'string' && /^[a-zA-Z0-9_-]{3,64}$/.test(id.trim());
+      }
+
+      /** Formats numeric price with currency symbol */
+      function formatPrice(value, currency) {
+        const num = Number(value) || 0;
+        return (currency || '$') + num.toFixed(2);
+      }
+
+      /** Formats timestamp into readable HH:MM + date if not today */
+      function formatTimestamp(ts) {
+        const d = new Date(ts);
+        if (isNaN(d.getTime())) return '';
+        const now = new Date();
+        const isToday = d.toDateString() === now.toDateString();
+        const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        if (isToday) return timeStr;
+        return d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', ' + timeStr;
+      }
+
+      /** Returns relative time elapsed string (e.g. "Just now", "4m ago") */
+      function timeAgo(ts) {
+        const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+        if (diffSec < 45) return 'Just now';
+        const diffMin = Math.floor(diffSec / 60);
+        if (diffMin < 60) return diffMin + 'm ago';
+        const diffHr = Math.floor(diffMin / 60);
+        if (diffHr < 24) return diffHr + 'h ago';
+        return Math.floor(diffHr / 24) + 'd ago';
+      }
+
+      /** Builds the canonical Customer Ordering URL for a given Restaurant ID */
+      function getOrderingUrl(restaurantId) {
+        try {
+          const base = window.location.href.split('?')[0].split('#')[0];
+          return base + '?mode=order&restaurant=' + encodeURIComponent(restaurantId);
+        } catch (e) {
+          return '?mode=order&restaurant=' + encodeURIComponent(restaurantId);
+        }
+      }
+
+      /** Checks if current environment is local file / localhost / preview iframe */
+      function getEnvironmentNotice() {
+        const proto = window.location.protocol;
+        const host = window.location.hostname;
+        if (proto === 'file:' || proto === 'about:' || proto === 'blob:' || proto === 'data:') {
+          return {
+            isLocalOnly: true,
+            text: 'Running locally (' + proto + '//). To test right now, click "Open Customer View" in a new tab on this device. Host this single HTML file on any static HTTPS host (GitHub Pages, Netlify, Cloudflare Pages) so customer phones can scan the QR code.'
+          };
+        }
+        if (host === 'localhost' || host === '127.0.0.1') {
+          return {
+            isLocalOnly: true,
+            text: 'Running on localhost. Open the link in another browser tab to test live WebRTC orders, or access via your local network IP / HTTPS host for mobile QR scanning.'
+          };
+        }
+        return { isLocalOnly: false, text: '' };
+      }
+
+      /**
+       * Copies text to clipboard using document.execCommand('copy') for maximum
+       * compatibility inside iframes and local contexts.
+       */
+      function copyToClipboard(text) {
+        try {
+          const textarea = document.createElement('textarea');
+          textarea.value = text;
+          textarea.setAttribute('readonly', '');
+          textarea.style.position = 'fixed';
+          textarea.style.top = '-9999px';
+          textarea.style.left = '-9999px';
+          document.body.appendChild(textarea);
+          textarea.select();
+          textarea.setSelectionRange(0, textarea.value.length);
+          const ok = document.execCommand('copy');
+          document.body.removeChild(textarea);
+          return ok;
+        } catch (err) {
+          console.error('Copy failed:', err);
+          return false;
+        }
+      }
+
+      /**
+       * Subtle Web Audio API Notification Chime
+       * Generates a clean, pleasant harmonic chime without any external audio URLs.
+       */
+      let sharedAudioCtx = null;
+      function playNotificationChime(variant) {
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtx) return;
+          if (!sharedAudioCtx) {
+            sharedAudioCtx = new AudioCtx();
+          }
+          if (sharedAudioCtx.state === 'suspended') {
+            sharedAudioCtx.resume().catch(() => {});
+          }
+
+          const now = sharedAudioCtx.currentTime;
+          // POS New Order: bright 3-note ascending chime; Customer status update: gentle 2-note ding
+          const notes = variant === 'status'
+            ? [{ f: 587.33, t: 0, d: 0.22 }, { f: 880.0, t: 0.12, d: 0.32 }]
+            : [{ f: 523.25, t: 0, d: 0.18 }, { f: 659.25, t: 0.12, d: 0.18 }, { f: 783.99, t: 0.24, d: 0.42 }];
+
+          notes.forEach((n) => {
+            const osc = sharedAudioCtx.createOscillator();
+            const gain = sharedAudioCtx.createGain();
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(n.f, now + n.t);
+
+            gain.gain.setValueAtTime(0.0001, now + n.t);
+            gain.gain.exponentialRampToValueAtTime(0.18, now + n.t + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + n.t + n.d);
+
+            osc.connect(gain);
+            gain.connect(sharedAudioCtx.destination);
+            osc.start(now + n.t);
+            osc.stop(now + n.t + n.d + 0.05);
+          });
+        } catch (err) {
+          // Silently ignore if audio context is blocked before user gesture
+          console.warn('Audio chime skipped:', err);
+        }
+      }
+
+      /**
+       * Compresses a user-selected logo image file to a lightweight Base64 string
+       * using an offscreen canvas so it safely fits inside localStorage.
+       */
+      function compressImageFile(file, maxDimension, quality) {
+        return new Promise((resolve, reject) => {
+          if (!file || !file.type.startsWith('image/')) {
+            return reject(new Error('Please select a valid image file (PNG, JPG, WebP, GIF).'));
+          }
+          if (file.size > 8 * 1024 * 1024) {
+            return reject(new Error('Image file is too large (max 8MB before compression).'));
+          }
+          const reader = new FileReader();
+          reader.onerror = () => reject(new Error('Failed to read the selected file.'));
+          reader.onload = (ev) => {
+            const img = new Image();
+            img.onerror = () => reject(new Error('Could not decode the selected image.'));
+            img.onload = () => {
+              try {
+                let w = img.width;
+                let h = img.height;
+                const maxDim = maxDimension || 240;
+                if (w > maxDim || h > maxDim) {
+                  if (w >= h) {
+                    h = Math.round((h * maxDim) / w);
+                    w = maxDim;
+                  } else {
+                    w = Math.round((w * maxDim) / h);
+                    h = maxDim;
+                  }
+                }
+                const canvas = document.createElement('canvas');
+                canvas.width = w;
+                canvas.height = h;
+                const ctx = canvas.getContext('2d');
+                ctx.clearRect(0, 0, w, h);
+                ctx.drawImage(img, 0, 0, w, h);
+
+                // Prefer WebP if supported, fallback to JPEG
+                let dataUrl = canvas.toDataURL('image/webp', quality || 0.78);
+                if (!dataUrl.startsWith('data:image/webp')) {
+                  dataUrl = canvas.toDataURL('image/jpeg', quality || 0.78);
+                }
+
+                // Enforce strict localStorage budget for a single logo (~150KB)
+                if (dataUrl.length > 160000) {
+                  dataUrl = canvas.toDataURL('image/jpeg', 0.55);
+                }
+                if (dataUrl.length > 180000) {
+                  return reject(new Error('Compressed image is still too large for localStorage. Try a simpler logo image.'));
+                }
+                resolve({
+                  dataUrl: dataUrl,
+                  sizeKB: Math.round((dataUrl.length * 3) / 4 / 1024)
+                });
+              } catch (err) {
+                reject(new Error('Image compression failed: ' + err.message));
+              }
+            };
+            img.src = ev.target.result;
+          };
+          reader.readAsDataURL(file);
+        });
+      }
+
+      /** Renders a clean avatar/logo box with automatic fallback if an image URL fails */
+      function renderLogoHtml(logoUrl, name, sizeClasses) {
+        const initials = (name || 'PB')
+          .trim()
+          .split(/\s+/)
+          .slice(0, 2)
+          .map((w) => w[0] || '')
+          .join('')
+          .toUpperCase() || 'PB';
+        const size = sizeClasses || 'w-11 h-11';
+        if (logoUrl && logoUrl.trim()) {
+          return `
+            <div class="${size} rounded-xl bg-brand-50 border border-slate-200 overflow-hidden flex items-center justify-center shrink-0 relative">
+              <img src="${escapeHtml(logoUrl)}" alt="${escapeHtml(name)}"
+                class="w-full h-full object-cover"
+                onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
+              <div style="display:none" class="w-full h-full items-center justify-center bg-gradient-to-br from-brand-500 to-brand-600 text-white font-bold text-sm">
+                ${escapeHtml(initials)}
+              </div>
+            </div>
+          `;
+        }
+        return `
+          <div class="${size} rounded-xl bg-gradient-to-br from-brand-500 to-brand-600 text-white font-bold text-sm flex items-center justify-center shrink-0 shadow-sm">
+            ${escapeHtml(initials)}
+          </div>
+        `;
+      }
+
+      /* ============================================================================
+         3. GLOBAL UI HELPERS: TOASTS & CUSTOM MODALS (ZERO alert/confirm!)
+         ============================================================================ */
+
+      /** Shows a non-blocking floating toast notification */
+      function showToast(message, type, duration) {
+        const container = document.getElementById('toast-container');
+        if (!container) return;
+
+        const styles = {
+          success: 'bg-emerald-900 text-white border-emerald-700',
+          error: 'bg-rose-900 text-white border-rose-700',
+          warning: 'bg-amber-900 text-white border-amber-700',
+          info: 'bg-slate-900 text-white border-slate-700',
+          order: 'bg-brand-600 text-white border-brand-500'
+        };
+        const icons = {
+          success: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/>',
+          error: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>',
+          warning: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>',
+          info: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>',
+          order: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"/>'
+        };
+
+        const kind = styles[type] ? type : 'info';
+        const el = document.createElement('div');
+        el.className = 'pointer-events-auto animate-toast-in flex items-start gap-3 px-4 py-3 rounded-xl border shadow-xl text-sm font-medium ' + styles[kind];
+        el.innerHTML = `
+          <svg class="w-5 h-5 shrink-0 mt-0.5 opacity-90" fill="none" stroke="currentColor" viewBox="0 0 24 24">${icons[kind]}</svg>
+          <span class="flex-1 leading-snug">${escapeHtml(message)}</span>
+          <button type="button" class="opacity-70 hover:opacity-100 p-0.5 -mr-1" aria-label="Dismiss">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+          </button>
+        `;
+
+        const dismiss = () => {
+          el.style.transition = 'opacity 180ms ease, transform 180ms ease';
+          el.style.opacity = '0';
+          el.style.transform = 'translateY(-8px)';
+          setTimeout(() => el.remove(), 200);
+        };
+        el.querySelector('button').addEventListener('click', dismiss);
+        container.appendChild(el);
+        setTimeout(dismiss, duration || 3800);
+      }
+
+      /** Closes the active global modal */
+      function closeModal() {
+        const root = document.getElementById('modal-root');
+        if (root) {
+          root.classList.add('hidden');
+          root.innerHTML = '';
+        }
+      }
+
+      /** Opens a custom modal with arbitrary HTML body */
+      function openModal(contentHtml, options) {
+        const opts = options || {};
+        const root = document.getElementById('modal-root');
+        if (!root) return null;
+        root.classList.remove('hidden');
+        root.innerHTML = `
+          <div class="fixed inset-0 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-4" data-modal-backdrop="true">
+            <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full ${opts.maxWidth || 'max-w-md'} max-h-[90vh] flex flex-col overflow-hidden animate-fade-in">
+              ${contentHtml}
+            </div>
+          </div>
+        `;
+        if (!opts.preventBackdropClose) {
+          root.querySelector('[data-modal-backdrop]').addEventListener('click', (e) => {
+            if (e.target.getAttribute('data-modal-backdrop') === 'true') {
+              closeModal();
+            }
+          });
+        }
+        return root;
+      }
+
+      /** Promise-based confirmation modal (replaces native confirm()) */
+      function showConfirmModal({ title, message, confirmLabel, cancelLabel, danger }) {
+        return new Promise((resolve) => {
+          const btnClass = danger
+            ? 'bg-rose-600 hover:bg-rose-700 text-white'
+            : 'bg-brand-600 hover:bg-brand-700 text-white';
+          const root = openModal(`
+            <div class="p-6">
+              <h3 class="text-lg font-bold text-slate-900">${escapeHtml(title || 'Confirm Action')}</h3>
+              <p class="mt-2 text-sm text-slate-600 leading-relaxed">${escapeHtml(message || 'Are you sure?')}</p>
+              <div class="mt-6 flex items-center justify-end gap-3">
+                <button type="button" id="modal-cancel-btn" class="px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition">
+                  ${escapeHtml(cancelLabel || 'Cancel')}
+                </button>
+                <button type="button" id="modal-confirm-btn" class="px-4 py-2.5 rounded-xl text-sm font-semibold transition shadow-sm ${btnClass}">
+                  ${escapeHtml(confirmLabel || 'Confirm')}
+                </button>
+              </div>
+            </div>
+          `, { preventBackdropClose: true });
+
+          root.querySelector('#modal-cancel-btn').addEventListener('click', () => {
+            closeModal();
+            resolve(false);
+          });
+          root.querySelector('#modal-confirm-btn').addEventListener('click', () => {
+            closeModal();
+            resolve(true);
+          });
+        });
+      }
+
+      /* ============================================================================
+         4. PERSISTENCE LAYER (localStorage WITH QUOTA & SCHEMA SAFETY)
+         ============================================================================ */
+
+      const Storage = {
+        load() {
+          try {
+            const raw = localStorage.getItem(STORAGE_KEY);
+            if (!raw) {
+              const initial = createDefaultShopState();
+              this.save(initial);
+              return initial;
+            }
+            const parsed = JSON.parse(raw);
+            return this.normalize(parsed);
+          } catch (err) {
+            console.error('Failed to read localStorage:', err);
+            const fallback = createDefaultShopState();
+            return fallback;
+          }
+        },
+
+        peek() {
+          try {
+            const raw = localStorage.getItem(STORAGE_KEY);
+            return raw ? this.normalize(JSON.parse(raw)) : null;
+          } catch (e) {
+            return null;
+          }
+        },
+
+        normalize(data) {
+          const def = createDefaultShopState();
+          if (!data || typeof data !== 'object') return def;
+
+          const shop = data.shop && typeof data.shop === 'object' ? data.shop : {};
+          const normalized = {
+            version: 1,
+            shop: {
+              id: isValidRestaurantId(shop.id) ? shop.id : def.shop.id,
+              name: typeof shop.name === 'string' && shop.name.trim() ? shop.name.trim() : def.shop.name,
+              description: typeof shop.description === 'string' ? shop.description : '',
+              logo: typeof shop.logo === 'string' ? shop.logo : '',
+              tableCount: Math.max(1, Math.min(500, parseInt(shop.tableCount, 10) || 12)),
+              currency: typeof shop.currency === 'string' && shop.currency.trim() ? shop.currency.trim().slice(0, 4) : '$'
+            },
+            categories: Array.isArray(data.categories)
+              ? data.categories.filter((c) => c && c.id && c.name)
+              : def.categories,
+            items: Array.isArray(data.items)
+              ? data.items
+                  .filter((i) => i && i.id && i.name)
+                  .map((i) => ({
+                    id: String(i.id),
+                    categoryId: String(i.categoryId || ''),
+                    name: String(i.name),
+                    description: String(i.description || ''),
+                    price: Math.max(0, Number(i.price) || 0),
+                    imageUrl: String(i.imageUrl || ''),
+                    available: i.available !== false
+                  }))
+              : def.items,
+            orders: Array.isArray(data.orders) ? data.orders : [],
+            orderCounter: Number(data.orderCounter) || 1001
+          };
+          return normalized;
+        },
+
+        save(state) {
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+            return { ok: true };
+          } catch (err) {
+            console.error('localStorage save error:', err);
+            const msg = err && err.name === 'QuotaExceededError'
+              ? 'Browser storage limit reached! Try removing or compressing your logo, or clearing completed orders.'
+              : 'Could not save to localStorage: ' + (err.message || 'Unknown error');
+            showToast(msg, 'error', 6000);
+            return { ok: false, error: msg };
+          }
+        },
+
+        getUsageKB() {
+          try {
+            const raw = localStorage.getItem(STORAGE_KEY) || '';
+            return Math.max(1, Math.round((raw.length * 2) / 1024));
+          } catch (e) {
+            return 0;
+          }
+        }
+      };
+
+      /* ============================================================================
+         5. ROUTER & LIFECYCLE MANAGEMENT
+         ============================================================================ */
+
+      let activeController = null;
+
+      /** Reads current routing mode from URL query parameters */
+      function parseUrlRoute() {
+        const params = new URLSearchParams(window.location.search);
+        const mode = (params.get('mode') || '').toLowerCase();
+        const restaurant = (params.get('restaurant') || '').trim();
+        if (mode === 'dash') {
+          return { mode: 'dash', restaurant: '' };
+        }
+        if (mode === 'order') {
+          return { mode: 'order', restaurant: restaurant };
+        }
+        return { mode: 'landing', restaurant: '' };
+      }
+
+      /** Cleanly tears down active PeerJS connections/timers before mounting a new view */
+      function cleanupActiveView() {
+        if (activeController && typeof activeController.destroy === 'function') {
+          try {
+            activeController.destroy();
+          } catch (e) {
+            console.warn('Cleanup warning:', e);
+          }
+        }
+        activeController = null;
+        closeModal();
+      }
+
+      /** Navigates cleanly to another mode while updating the browser URL when allowed */
+      function navigateTo(mode, restaurantId) {
+        let query = '';
+        if (mode === 'dash') {
+          query = '?mode=dash';
+        } else if (mode === 'order') {
+          query = '?mode=order&restaurant=' + encodeURIComponent(restaurantId || '');
+        }
+        try {
+          const base = window.location.pathname || '';
+          window.history.pushState({ mode, restaurantId }, '', base + query);
+        } catch (err) {
+          // Sandboxed iframes or file:// may restrict pushState; render directly anyway
+        }
+        mountRoute({ mode: mode || 'landing', restaurant: restaurantId || '' });
+      }
+
+      /** Mounts the appropriate view controller */
+      function mountRoute(route) {
+        cleanupActiveView();
+        window.scrollTo(0, 0);
+
+        if (route.mode === 'dash') {
+          activeController = new DashboardController();
+          activeController.init();
+        } else if (route.mode === 'order') {
+          activeController = new CustomerController(route.restaurant);
+          activeController.init();
+        } else {
+          activeController = new LandingController();
+          activeController.init();
+        }
+      }
+
+      window.addEventListener('popstate', () => {
+        mountRoute(parseUrlRoute());
+      });
+
+      /* ============================================================================
+         6. VIEW 1: LANDING SCREEN (Default Route)
+         ============================================================================ */
+
+      class LandingController {
+        init() {
+          const savedShop = Storage.peek();
+          const app = document.getElementById('app');
+
+          app.innerHTML = `
+            <div class="min-h-screen flex flex-col bg-gradient-to-b from-white via-slate-50 to-orange-50/40">
+              <!-- Top Nav -->
+              <header class="w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 flex items-center justify-between">
+                <div class="flex items-center gap-2.5">
+                  <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-brand-500 to-brand-600 flex items-center justify-center text-white shadow-md shadow-brand-500/20">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"/>
+                    </svg>
+                  </div>
+                  <div>
+                    <span class="text-xl font-extrabold tracking-tight text-slate-900">Peer<span class="text-brand-600">Bite</span></span>
+                    <span class="hidden sm:inline-block ml-2 px-2 py-0.5 text-[11px] font-semibold rounded-full bg-brand-100 text-brand-700">Zero-Server POS</span>
+                  </div>
+                </div>
+                <button type="button" id="landing-nav-dash" class="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition shadow-sm">
+                  Open POS Dashboard
+                </button>
+              </header>
+
+              <!-- Hero Section -->
+              <main class="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-8 pb-16">
+                <div class="text-center max-w-3xl mx-auto">
+                  <div class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white border border-slate-200 shadow-xs text-xs font-semibold text-slate-700 mb-6">
+                    <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                    Direct Peer-to-Peer WebRTC · Cloudflare STUN
+                  </div>
+                  <h1 class="text-4xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight text-slate-900 leading-[1.1]">
+                    Restaurant POS & QR Ordering with <span class="text-transparent bg-clip-text bg-gradient-to-r from-brand-600 to-amber-500">Zero Backend</span>
+                  </h1>
+                  <p class="mt-5 text-base sm:text-lg text-slate-600 leading-relaxed max-w-2xl mx-auto">
+                    Turn any laptop or tablet into a live restaurant POS. Customers scan a QR code on their phones to browse your menu, order from their table, and receive real-time kitchen status updates directly over WebRTC.
+                  </p>
+                </div>
+
+                <!-- Two Primary Action Cards -->
+                <div class="mt-12 grid grid-cols-1 lg:grid-cols-2 gap-6 max-w-5xl mx-auto">
+                  <!-- Restaurant Owner Card -->
+                  <div class="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-lg shadow-slate-200/50 flex flex-col justify-between">
+                    <div>
+                      <div class="w-12 h-12 rounded-2xl bg-brand-100 text-brand-600 flex items-center justify-center mb-5">
+                        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 17V7m0 10a2 2 0 01-2 2H5a2 2 0 01-2-2V7a2 2 0 012-2h2a2 2 0 012 2m0 10a2 2 0 002 2h2a2 2 0 002-2M9 7a2 2 0 012-2h2a2 2 0 012 2m0 10V7m0 10a2 2 0 002 2h2a2 2 0 002-2V7a2 2 0 00-2-2h-2a2 2 0 00-2 2"/>
+                        </svg>
+                      </div>
+                      <h2 class="text-2xl font-bold text-slate-900">For Restaurants</h2>
+                      <p class="mt-2 text-sm text-slate-600 leading-relaxed">
+                        Launch your POS dashboard to customize your shop, build your menu, generate a table QR code, and manage live incoming orders with sound alerts.
+                      </p>
+
+                      ${savedShop ? `
+                        <div class="mt-5 p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex items-center gap-3">
+                          ${renderLogoHtml(savedShop.shop.logo, savedShop.shop.name, 'w-10 h-10')}
+                          <div class="min-w-0 flex-1">
+                            <p class="text-xs font-semibold uppercase tracking-wider text-slate-400">Saved Local Shop</p>
+                            <p class="text-sm font-bold text-slate-900 truncate">${escapeHtml(savedShop.shop.name)}</p>
+                            <p class="text-xs text-slate-500 font-mono truncate">ID: ${escapeHtml(savedShop.shop.id)}</p>
+                          </div>
+                        </div>
+                      ` : `
+                        <ul class="mt-5 space-y-2.5 text-sm text-slate-600">
+                          <li class="flex items-center gap-2">
+                            <svg class="w-4 h-4 text-emerald-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7"/></svg>
+                            Auto-saved in browser <code class="text-xs bg-slate-100 px-1.5 py-0.5 rounded">localStorage</code>
+                          </li>
+                          <li class="flex items-center gap-2">
+                            <svg class="w-4 h-4 text-emerald-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7"/></svg>
+                            Pre-loaded sample menu so you can test in seconds
+                          </li>
+                          <li class="flex items-center gap-2">
+                            <svg class="w-4 h-4 text-emerald-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7"/></svg>
+                            Printable QR poster & full JSON backup/restore
+                          </li>
+                        </ul>
+                      `}
+                    </div>
+
+                    <div class="mt-7">
+                      <button type="button" id="landing-launch-dash" class="w-full py-3.5 px-5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-bold text-sm shadow-md shadow-brand-600/20 transition flex items-center justify-center gap-2">
+                        <span>${savedShop ? 'Resume Restaurant Dashboard' : 'Launch Restaurant Dashboard'}</span>
+                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 7l5 5m0 0l-5 5m5-5H6"/></svg>
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- Customer / Demo Card -->
+                  <div class="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-lg shadow-slate-200/50 flex flex-col justify-between">
+                    <div>
+                      <div class="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-600 flex items-center justify-center mb-5">
+                        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 18h.01M8 21h8a2 2 0 002-2V5a2 2 0 00-2-2H8a2 2 0 00-2 2v14a2 2 0 002 2z"/>
+                        </svg>
+                      </div>
+                      <h2 class="text-2xl font-bold text-slate-900">For Customers</h2>
+                      <p class="mt-2 text-sm text-slate-600 leading-relaxed">
+                        Normally, just scan the QR code at your restaurant table. Have a Restaurant ID or want to test the customer screen alongside an open Dashboard tab? Enter it below:
+                      </p>
+
+                      <form id="landing-customer-form" class="mt-5 space-y-3">
+                        <div>
+                          <label for="landing-rest-id" class="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+                            Restaurant ID
+                          </label>
+                          <input id="landing-rest-id" type="text" value="${savedShop ? escapeHtml(savedShop.shop.id) : ''}"
+                            placeholder="e.g. pb-k7x9m2p4"
+                            class="w-full px-4 py-3 rounded-xl border border-slate-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-200 outline-none text-sm font-mono transition" />
+                        </div>
+                        <button type="submit" class="w-full py-3.5 px-5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm transition flex items-center justify-center gap-2">
+                          <span>Open Customer Ordering Screen</span>
+                          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 5l7 7m0 0l-7 7m7-7H3"/></svg>
+                        </button>
+                      </form>
+                    </div>
+
+                    <div class="mt-5 p-3.5 rounded-2xl bg-amber-50 border border-amber-200/80 text-xs text-amber-900 leading-relaxed">
+                      <strong class="font-semibold">Quick Two-Tab Demo Tip:</strong> Open the <strong>Restaurant Dashboard</strong> in Tab 1 (keep it open so its WebRTC host stays online), then open the <strong>Customer Link</strong> in Tab 2 or scan the QR code on your phone!
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Feature Highlights -->
+                <div class="mt-14 max-w-5xl mx-auto grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div class="p-5 rounded-2xl bg-white/80 border border-slate-200/80">
+                    <p class="text-sm font-bold text-slate-900">1. Instant Menu Sync</p>
+                    <p class="mt-1 text-xs text-slate-600 leading-relaxed">Toggle an item sold out or change a price in the dashboard and connected phones update live.</p>
+                  </div>
+                  <div class="p-5 rounded-2xl bg-white/80 border border-slate-200/80">
+                    <p class="text-sm font-bold text-slate-900">2. Live Order Tracking</p>
+                    <p class="mt-1 text-xs text-slate-600 leading-relaxed">Status changes (Pending → Preparing → Ready → Completed) push straight back to the customer's screen.</p>
+                  </div>
+                  <div class="p-5 rounded-2xl bg-white/80 border border-slate-200/80">
+                    <p class="text-sm font-bold text-slate-900">3. 100% Private & Portable</p>
+                    <p class="mt-1 text-xs text-slate-600 leading-relaxed">All shop settings, menus, and orders stay on your device with one-click JSON export and import.</p>
+                  </div>
+                </div>
+              </main>
+            </div>
+          `;
+
+          document.getElementById('landing-nav-dash').addEventListener('click', () => navigateTo('dash'));
+          document.getElementById('landing-launch-dash').addEventListener('click', () => navigateTo('dash'));
+          document.getElementById('landing-customer-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const rawVal = document.getElementById('landing-rest-id').value.trim();
+            // Allow pasting either a raw ID or a full ordering URL
+            let id = rawVal;
+            if (rawVal.includes('restaurant=')) {
+              try {
+                const u = new URL(rawVal, window.location.href);
+                id = (u.searchParams.get('restaurant') || '').trim();
+              } catch (_) {}
+            }
+            if (!isValidRestaurantId(id)) {
+              showToast('Please enter a valid Restaurant ID (e.g. pb-a1b2c3d4).', 'warning');
+              return;
+            }
+            navigateTo('order', id);
+          });
+        }
+
+        destroy() {}
+      }
+
+      /* ============================================================================
+         7. VIEW 2: RESTAURANT DASHBOARD & POS (?mode=dash)
+         ============================================================================ */
+
+      class DashboardController {
+        constructor() {
+          this.state = Storage.load();
+          this.activeTab = 'orders'; // 'orders' | 'menu' | 'qr' | 'settings'
+          this.orderViewFilter = 'active'; // 'active' | 'completed'
+          this.menuCategoryFilter = 'all';
+          this.menuSearch = '';
+          this.soundEnabled = true;
+
+          // PeerJS Host State
+          this.peer = null;
+          this.peerStatus = 'connecting'; // 'connecting' | 'online' | 'offline' | 'error'
+          this.peerErrorText = '';
+          this.connections = new Map(); // peerId -> DataConnection
+          this.orderSubscribers = new Map(); // orderId -> Set<peerId>
+          this.reconnectTimer = null;
+          this.timeTicker = null;
+          this.isDestroyed = false;
+        }
+
+        init() {
+          this.renderShell();
+          this.renderActiveTab();
+          this.initHostPeer();
+
+          // Refresh relative timestamps every 30s on Orders tab
+          this.timeTicker = setInterval(() => {
+            if (this.activeTab === 'orders' && !this.isDestroyed) {
+              this.renderOrdersTab();
+            }
+          }, 30000);
+        }
+
+        destroy() {
+          this.isDestroyed = true;
+          if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+          if (this.timeTicker) clearInterval(this.timeTicker);
+          this.connections.forEach((conn) => {
+            try { conn.close(); } catch (_) {}
+          });
+          this.connections.clear();
+          if (this.peer) {
+            try { this.peer.destroy(); } catch (_) {}
+            this.peer = null;
+          }
+        }
+
+        /* ---------------- PeerJS Host Engine ---------------- */
+
+        initHostPeer() {
+          if (this.isDestroyed) return;
+          if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+          }
+          if (this.peer) {
+            try { this.peer.destroy(); } catch (_) {}
+            this.peer = null;
+          }
+          this.connections.clear();
+          this.setPeerStatus('connecting', '');
+
+          if (typeof Peer === 'undefined') {
+            this.setPeerStatus('error', 'PeerJS library failed to load. Check your internet connection.');
+            return;
+          }
+
+          try {
+            const peer = new Peer(this.state.shop.id, PEER_CONFIG);
+            this.peer = peer;
+
+            peer.on('open', (id) => {
+              if (this.isDestroyed || this.peer !== peer) return;
+              this.setPeerStatus('online', '');
+              console.info('[PeerBite Host] Online as:', id);
+            });
+
+            peer.on('connection', (conn) => {
+              if (this.isDestroyed || this.peer !== peer) return;
+              this.handleIncomingConnection(conn);
+            });
+
+            peer.on('disconnected', () => {
+              if (this.isDestroyed || this.peer !== peer) return;
+              this.setPeerStatus('offline', 'Signaling server disconnected. Attempting to reconnect...');
+              this.reconnectTimer = setTimeout(() => {
+                if (!this.isDestroyed && this.peer && !this.peer.destroyed) {
+                  try {
+                    this.peer.reconnect();
+                  } catch (e) {
+                    this.initHostPeer();
+                  }
+                }
+              }, 3000);
+            });
+
+            peer.on('close', () => {
+              if (this.isDestroyed || this.peer !== peer) return;
+              this.setPeerStatus('offline', 'Peer connection closed.');
+            });
+
+            peer.on('error', (err) => {
+              if (this.isDestroyed || this.peer !== peer) return;
+              console.error('[PeerBite Host] Peer error:', err);
+              let friendly = err && err.message ? err.message : 'Connection error';
+              if (err && err.type === 'unavailable-id') {
+                friendly = 'This Restaurant ID is already open in another tab or window. Close the other tab and click Reconnect, or generate a new ID in Settings.';
+              } else if (err && err.type === 'network') {
+                friendly = 'Network error reaching PeerJS signaling server. Retrying...';
+                this.reconnectTimer = setTimeout(() => this.initHostPeer(), 5000);
+              }
+              this.setPeerStatus('error', friendly);
+            });
+          } catch (err) {
+            this.setPeerStatus('error', err.message || 'Unable to initialize WebRTC host.');
+          }
+        }
+
+        setPeerStatus(status, errorText) {
+          this.peerStatus = status;
+          this.peerErrorText = errorText || '';
+          this.updateStatusIndicators();
+          if (this.activeTab === 'qr') {
+            this.renderQrStatusCard();
+          }
+        }
+
+        handleIncomingConnection(conn) {
+          this.connections.set(conn.peer, conn);
+          this.updateStatusIndicators();
+
+          conn.on('open', () => {
+            // Immediately push shop + menu snapshot so customer loads super fast
+            this.sendMenuPayload(conn);
+          });
+
+          conn.on('data', (msg) => {
+            this.handleClientMessage(conn, msg);
+          });
+
+          conn.on('close', () => {
+            this.connections.delete(conn.peer);
+            this.updateStatusIndicators();
+          });
+
+          conn.on('error', (err) => {
+            console.warn('[PeerBite Host] Client conn error:', err);
+            this.connections.delete(conn.peer);
+            this.updateStatusIndicators();
+          });
+        }
+
+        sendMenuPayload(conn) {
+          if (!conn || !conn.open) return;
+          try {
+            conn.send({
+              type: 'MENU_DATA',
+              payload: {
+                shop: {
+                  id: this.state.shop.id,
+                  name: this.state.shop.name,
+                  description: this.state.shop.description,
+                  logo: this.state.shop.logo,
+                  tableCount: this.state.shop.tableCount,
+                  currency: this.state.shop.currency
+                },
+                categories: this.state.categories,
+                items: this.state.items.filter((item) => item.available !== false)
+              }
+            });
+          } catch (err) {
+            console.warn('Failed to send menu payload:', err);
+          }
+        }
+
+        broadcastMenuUpdate() {
+          this.connections.forEach((conn) => {
+            if (conn && conn.open) {
+              this.sendMenuPayload(conn);
+            }
+          });
+        }
+
+        handleClientMessage(conn, msg) {
+          if (!msg || typeof msg !== 'object') return;
+
+          switch (msg.type) {
+            case 'GET_MENU': {
+              this.sendMenuPayload(conn);
+              break;
+            }
+            case 'PING': {
+              try { conn.send({ type: 'PONG', ts: Date.now() }); } catch (_) {}
+              break;
+            }
+            case 'GET_ORDER_STATUS': {
+              const reqId = msg.payload && msg.payload.orderId;
+              const found = this.state.orders.find((o) => o.id === reqId);
+              if (found) {
+                // Re-associate subscriber so future updates reach the reconnected client
+                if (!this.orderSubscribers.has(found.id)) {
+                  this.orderSubscribers.set(found.id, new Set());
+                }
+                this.orderSubscribers.get(found.id).add(conn.peer);
+                found.customerPeerId = conn.peer;
+                try {
+                  conn.send({
+                    type: 'ORDER_STATUS_UPDATE',
+                    payload: {
+                      orderId: found.id,
+                      status: found.status,
+                      updatedAt: found.updatedAt || found.createdAt
+                    }
+                  });
+                } catch (_) {}
+              }
+              break;
+            }
+            case 'PLACE_ORDER': {
+              this.processIncomingOrder(conn, msg.payload || {});
+              break;
+            }
+            default:
+              break;
+          }
+        }
+
+        processIncomingOrder(conn, payload) {
+          const tableNum = parseInt(payload.tableNumber, 10);
+          if (isNaN(tableNum) || tableNum < 1 || tableNum > this.state.shop.tableCount) {
+            try {
+              conn.send({
+                type: 'ORDER_REJECTED',
+                payload: { reason: 'Table number must be between 1 and ' + this.state.shop.tableCount + '.' }
+              });
+            } catch (_) {}
+            return;
+          }
+
+          const rawItems = Array.isArray(payload.items) ? payload.items : [];
+          if (rawItems.length === 0) {
+            try {
+              conn.send({
+                type: 'ORDER_REJECTED',
+                payload: { reason: 'Your cart is empty.' }
+              });
+            } catch (_) {}
+            return;
+          }
+
+          // Re-verify items & prices against authoritative POS menu
+          const verifiedItems = [];
+          let calculatedTotal = 0;
+
+          for (const entry of rawItems) {
+            const menuItem = this.state.items.find((m) => m.id === entry.itemId);
+            const qty = Math.max(1, Math.min(99, parseInt(entry.qty, 10) || 1));
+            if (!menuItem || menuItem.available === false) {
+              try {
+                conn.send({
+                  type: 'ORDER_REJECTED',
+                  payload: {
+                    reason: '"' + (entry.name || 'An item') + '" is currently unavailable. Please review your cart.'
+                  }
+                });
+              } catch (_) {}
+              this.sendMenuPayload(conn);
+              return;
+            }
+            const lineTotal = Number((menuItem.price * qty).toFixed(2));
+            calculatedTotal += lineTotal;
+            verifiedItems.push({
+              itemId: menuItem.id,
+              name: menuItem.name,
+              price: menuItem.price,
+              qty: qty,
+              lineTotal: lineTotal
+            });
+          }
+
+          const orderNumber = this.state.orderCounter++;
+          const now = Date.now();
+          const newOrder = {
+            id: 'ORD-' + orderNumber,
+            orderNumber: orderNumber,
+            tableNumber: tableNum,
+            items: verifiedItems,
+            notes: typeof payload.notes === 'string' ? payload.notes.trim().slice(0, 400) : '',
+            total: Number(calculatedTotal.toFixed(2)),
+            status: 'Pending',
+            createdAt: now,
+            updatedAt: now,
+            customerPeerId: conn.peer
+          };
+
+          this.state.orders.unshift(newOrder);
+          Storage.save(this.state);
+
+          // Track subscriber for live status push updates
+          if (!this.orderSubscribers.has(newOrder.id)) {
+            this.orderSubscribers.set(newOrder.id, new Set());
+          }
+          this.orderSubscribers.get(newOrder.id).add(conn.peer);
+
+          // Acknowledge immediately over WebRTC
+          try {
+            conn.send({
+              type: 'ORDER_ACK',
+              payload: { order: newOrder }
+            });
+          } catch (err) {
+            console.warn('Could not send ORDER_ACK:', err);
+          }
+
+          // Sound + visual notification
+          if (this.soundEnabled) {
+            playNotificationChime('order');
+          }
+          showToast(
+            'New Order #' + newOrder.orderNumber + ' · Table ' + newOrder.tableNumber + ' (' + formatPrice(newOrder.total, this.state.shop.currency) + ')',
+            'order',
+            6000
+          );
+
+          this.updatePendingBadges();
+          if (this.activeTab === 'orders') {
+            this.renderOrdersTab();
+          }
+        }
+
+        updateOrderStatus(orderId, newStatus) {
+          if (!ORDER_STATUSES.includes(newStatus)) return;
+          const order = this.state.orders.find((o) => o.id === orderId);
+          if (!order) return;
+
+          order.status = newStatus;
+          order.updatedAt = Date.now();
+          Storage.save(this.state);
+
+          // Push live status update to all subscribed customer connections for this order
+          const peerIds = new Set();
+          if (order.customerPeerId) peerIds.add(order.customerPeerId);
+          if (this.orderSubscribers.has(order.id)) {
+            this.orderSubscribers.get(order.id).forEach((pid) => peerIds.add(pid));
+          }
+
+          let pushed = false;
+          peerIds.forEach((pid) => {
+            const conn = this.connections.get(pid);
+            if (conn && conn.open) {
+              try {
+                conn.send({
+                  type: 'ORDER_STATUS_UPDATE',
+                  payload: {
+                    orderId: order.id,
+                    status: order.status,
+                    updatedAt: order.updatedAt
+                  }
+                });
+                pushed = true;
+              } catch (_) {}
+            }
+          });
+
+          showToast(
+            'Order #' + order.orderNumber + ' marked as ' + newStatus + (pushed ? ' (customer notified live)' : ''),
+            'success',
+            2800
+          );
+
+          this.updatePendingBadges();
+          if (this.activeTab === 'orders') {
+            this.renderOrdersTab();
+          }
+        }
+
+        /* ---------------- Dashboard Shell & Navigation ---------------- */
+
+        renderShell() {
+          const app = document.getElementById('app');
+          app.innerHTML = `
+            <div class="min-h-screen flex flex-col lg:flex-row bg-slate-50">
+              <!-- Desktop Sidebar -->
+              <aside class="hidden lg:flex lg:flex-col lg:w-68 xl:w-72 bg-slate-900 text-slate-200 shrink-0 border-r border-slate-800">
+                <div class="p-5 border-b border-slate-800">
+                  <div class="flex items-center gap-3">
+                    <div id="sidebar-shop-logo">${renderLogoHtml(this.state.shop.logo, this.state.shop.name, 'w-11 h-11')}</div>
+                    <div class="min-w-0 flex-1">
+                      <h1 id="sidebar-shop-name" class="font-bold text-white text-base truncate">${escapeHtml(this.state.shop.name)}</h1>
+                      <p class="text-xs text-slate-400 font-mono truncate">${escapeHtml(this.state.shop.id)}</p>
+                    </div>
+                  </div>
+
+                  <!-- Live Host Connection Status Pill -->
+                  <div id="sidebar-status-box" class="mt-4 p-3 rounded-xl bg-slate-800/80 border border-slate-700/70"></div>
+                </div>
+
+                <nav class="flex-1 p-3 space-y-1" id="desktop-nav">
+                  ${this.renderNavButtonHtml('orders', 'Live POS Orders', 'M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01')}
+                  ${this.renderNavButtonHtml('menu', 'Menu Management', 'M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253')}
+                  ${this.renderNavButtonHtml('qr', 'QR Code & Link', 'M12 4v1m6 11h2m-6 0h-2v4m0-11v3m0 0h.01M12 12h4.01M16 20h4M4 12h4m12 0h.01M5 8h2a1 1 0 001-1V5a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1zm12 0h2a1 1 0 001-1V5a1 1 0 00-1-1h-2a1 1 0 00-1 1v2a1 1 0 001 1zM5 20h2a1 1 0 001-1v-2a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1z')}
+                  ${this.renderNavButtonHtml('settings', 'Shop Settings', 'M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z M15 12a3 3 0 11-6 0 3 3 0 016 0z')}
+                </nav>
+
+                <div class="p-4 border-t border-slate-800 space-y-2">
+                  <button type="button" id="sidebar-open-customer" class="w-full py-2.5 px-3 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold transition flex items-center justify-center gap-2">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"/></svg>
+                    Open Customer View (New Tab)
+                  </button>
+                  <div class="flex items-center justify-between gap-2 pt-1">
+                    <button type="button" id="sidebar-sound-toggle" class="flex-1 py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 transition flex items-center justify-center gap-1.5">
+                      <span id="sidebar-sound-label">Sound: On</span>
+                    </button>
+                    <button type="button" id="sidebar-home-btn" class="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 transition" title="Return to Landing Page">
+                      Home
+                    </button>
+                  </div>
+                </div>
+              </aside>
+
+              <!-- Mobile Header & Navigation -->
+              <header class="lg:hidden bg-slate-900 text-white px-4 py-3 sticky top-0 z-30 shadow-md">
+                <div class="flex items-center justify-between gap-3">
+                  <div class="flex items-center gap-2.5 min-w-0">
+                    <div id="mobile-shop-logo">${renderLogoHtml(this.state.shop.logo, this.state.shop.name, 'w-9 h-9')}</div>
+                    <div class="min-w-0">
+                      <h1 id="mobile-shop-name" class="font-bold text-sm truncate">${escapeHtml(this.state.shop.name)}</h1>
+                      <div id="mobile-status-pill" class="text-[11px] flex items-center gap-1.5 text-slate-300"></div>
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-2 shrink-0">
+                    <button type="button" id="mobile-sound-toggle" class="p-2 rounded-lg bg-slate-800 text-slate-200 text-xs" title="Toggle Order Sound">🔊</button>
+                    <button type="button" id="mobile-open-customer" class="px-3 py-1.5 rounded-lg bg-brand-600 text-white text-xs font-semibold">Preview</button>
+                  </div>
+                </div>
+                <div class="mt-3 grid grid-cols-4 gap-1.5" id="mobile-nav">
+                  <button type="button" data-tab="orders" class="mobile-tab-btn py-2 px-1 rounded-lg text-xs font-semibold text-center transition">Orders <span class="pending-badge-inline"></span></button>
+                  <button type="button" data-tab="menu" class="mobile-tab-btn py-2 px-1 rounded-lg text-xs font-semibold text-center transition">Menu</button>
+                  <button type="button" data-tab="qr" class="mobile-tab-btn py-2 px-1 rounded-lg text-xs font-semibold text-center transition">QR Code</button>
+                  <button type="button" data-tab="settings" class="mobile-tab-btn py-2 px-1 rounded-lg text-xs font-semibold text-center transition">Settings</button>
+                </div>
+              </header>
+
+              <!-- Main Content Workspace -->
+              <main class="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
+                <!-- Error Banner when PeerJS has an issue -->
+                <div id="dash-peer-error-banner" class="hidden mb-5 p-4 rounded-2xl bg-rose-50 border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div class="flex items-start gap-3">
+                    <svg class="w-5 h-5 text-rose-600 shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+                    <div>
+                      <p class="text-sm font-bold text-rose-900">WebRTC Host Offline</p>
+                      <p id="dash-peer-error-text" class="text-xs text-rose-700 mt-0.5"></p>
+                    </div>
+                  </div>
+                  <button type="button" id="dash-peer-retry-btn" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shrink-0 transition">
+                    Reconnect Now
+                  </button>
+                </div>
+
+                <!-- Dynamic Active Tab Body -->
+                <div id="dash-tab-content"></div>
+              </main>
+            </div>
+          `;
+
+          // Wire Desktop + Mobile Navigation
+          app.querySelectorAll('[data-tab]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              this.switchTab(btn.getAttribute('data-tab'));
+            });
+          });
+
+          const openCustomerTab = () => {
+            const url = getOrderingUrl(this.state.shop.id);
+            const win = window.open(url, '_blank', 'noopener');
+            if (!win) {
+              showToast('Popup blocked — copy the link from the QR Code tab and open it in a new tab.', 'info');
+            }
+          };
+
+          document.getElementById('sidebar-open-customer').addEventListener('click', openCustomerTab);
+          document.getElementById('mobile-open-customer').addEventListener('click', openCustomerTab);
+          document.getElementById('sidebar-home-btn').addEventListener('click', () => navigateTo('landing'));
+          document.getElementById('dash-peer-retry-btn').addEventListener('click', () => this.initHostPeer());
+
+          const toggleSound = () => {
+            this.soundEnabled = !this.soundEnabled;
+            document.getElementById('sidebar-sound-label').textContent = this.soundEnabled ? 'Sound: On' : 'Sound: Muted';
+            document.getElementById('mobile-sound-toggle').textContent = this.soundEnabled ? '🔊' : '🔇';
+            if (this.soundEnabled) {
+              playNotificationChime('status');
+              showToast('Order sound alerts enabled.', 'info', 2000);
+            } else {
+              showToast('Order sound alerts muted.', 'info', 2000);
+            }
+          };
+          document.getElementById('sidebar-sound-toggle').addEventListener('click', toggleSound);
+          document.getElementById('mobile-sound-toggle').addEventListener('click', toggleSound);
+
+          this.updateNavActiveStyles();
+          this.updateStatusIndicators();
+          this.updatePendingBadges();
+        }
+
+        renderNavButtonHtml(tabId, label, svgPath) {
+          return `
+            <button type="button" data-tab="${tabId}" class="desktop-tab-btn w-full flex items-center justify-between px-3.5 py-3 rounded-xl text-sm font-semibold transition">
+              <span class="flex items-center gap-3">
+                <svg class="w-5 h-5 shrink-0 opacity-85" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="${svgPath}"/>
+                </svg>
+                <span>${label}</span>
+              </span>
+              ${tabId === 'orders' ? '<span class="pending-badge-pill hidden px-2 py-0.5 text-xs font-bold rounded-full bg-brand-500 text-white">0</span>' : ''}
+            </button>
+          `;
+        }
+
+        switchTab(tabId) {
+          this.activeTab = tabId;
+          this.updateNavActiveStyles();
+          this.renderActiveTab();
+        }
+
+        updateNavActiveStyles() {
+          document.querySelectorAll('.desktop-tab-btn').forEach((btn) => {
+            const isActive = btn.getAttribute('data-tab') === this.activeTab;
+            btn.className = 'desktop-tab-btn w-full flex items-center justify-between px-3.5 py-3 rounded-xl text-sm font-semibold transition ' +
+              (isActive ? 'bg-brand-600 text-white shadow-sm' : 'text-slate-300 hover:bg-slate-800 hover:text-white');
+          });
+          document.querySelectorAll('.mobile-tab-btn').forEach((btn) => {
+            const isActive = btn.getAttribute('data-tab') === this.activeTab;
+            btn.className = 'mobile-tab-btn py-2 px-1 rounded-lg text-xs font-semibold text-center transition ' +
+              (isActive ? 'bg-brand-600 text-white' : 'bg-slate-800 text-slate-300');
+          });
+        }
+
+        updateShopHeaderBranding() {
+          const sName = document.getElementById('sidebar-shop-name');
+          const mName = document.getElementById('mobile-shop-name');
+          const sLogo = document.getElementById('sidebar-shop-logo');
+          const mLogo = document.getElementById('mobile-shop-logo');
+          if (sName) sName.textContent = this.state.shop.name;
+          if (mName) mName.textContent = this.state.shop.name;
+          if (sLogo) sLogo.innerHTML = renderLogoHtml(this.state.shop.logo, this.state.shop.name, 'w-11 h-11');
+          if (mLogo) mLogo.innerHTML = renderLogoHtml(this.state.shop.logo, this.state.shop.name, 'w-9 h-9');
+        }
+
+        updateStatusIndicators() {
+          const statusMap = {
+            online: { label: 'Online', dot: 'bg-emerald-400', text: 'text-emerald-400' },
+            connecting: { label: 'Connecting...', dot: 'bg-amber-400 animate-pulse', text: 'text-amber-300' },
+            offline: { label: 'Offline', dot: 'bg-rose-400', text: 'text-rose-400' },
+            error: { label: 'Offline (Error)', dot: 'bg-rose-500', text: 'text-rose-400' }
+          };
+          const info = statusMap[this.peerStatus] || statusMap.offline;
+          const clientCount = this.connections.size;
+
+          const sBox = document.getElementById('sidebar-status-box');
+          if (sBox) {
+            sBox.innerHTML = `
+              <div class="flex items-center justify-between">
+                <div class="flex items-center gap-2">
+                  <span class="w-2.5 h-2.5 rounded-full ${info.dot}"></span>
+                  <span class="text-xs font-bold ${info.text}">${info.label}</span>
+                </div>
+                <span class="text-[11px] text-slate-400 font-medium">${clientCount} ${clientCount === 1 ? 'guest' : 'guests'}</span>
+              </div>
+              <p class="mt-1.5 text-[11px] text-slate-400">STUN: stun.cloudflare.com</p>
+            `;
+          }
+
+          const mPill = document.getElementById('mobile-status-pill');
+          if (mPill) {
+            mPill.innerHTML = `
+              <span class="w-2 h-2 rounded-full ${info.dot}"></span>
+              <span class="${info.text} font-semibold">${info.label}</span>
+              <span class="text-slate-400">· ${clientCount} online</span>
+            `;
+          }
+
+          const errBanner = document.getElementById('dash-peer-error-banner');
+          const errText = document.getElementById('dash-peer-error-text');
+          if (errBanner && errText) {
+            if (this.peerStatus === 'error' || this.peerStatus === 'offline') {
+              errBanner.classList.remove('hidden');
+              errText.textContent = this.peerErrorText || 'Disconnected from PeerJS network.';
+            } else {
+              errBanner.classList.add('hidden');
+            }
+          }
+        }
+
+        updatePendingBadges() {
+          const activeCount = this.state.orders.filter((o) => o.status !== 'Completed').length;
+          document.querySelectorAll('.pending-badge-pill').forEach((el) => {
+            el.textContent = activeCount;
+            el.classList.toggle('hidden', activeCount === 0);
+          });
+          document.querySelectorAll('.pending-badge-inline').forEach((el) => {
+            el.textContent = activeCount > 0 ? '(' + activeCount + ')' : '';
+          });
+        }
+
+        renderActiveTab() {
+          if (this.activeTab === 'orders') this.renderOrdersTab();
+          else if (this.activeTab === 'menu') this.renderMenuTab();
+          else if (this.activeTab === 'qr') this.renderQrTab();
+          else if (this.activeTab === 'settings') this.renderSettingsTab();
+        }
+
+        /* ---------------- TAB 1: LIVE POS ORDER QUEUE ---------------- */
+
+        renderOrdersTab() {
+          const container = document.getElementById('dash-tab-content');
+          if (!container) return;
+
+          const cur = this.state.shop.currency;
+          const allOrders = this.state.orders;
+          const activeOrders = allOrders.filter((o) => o.status !== 'Completed');
+          const completedOrders = allOrders.filter((o) => o.status === 'Completed');
+
+          const pendingCount = allOrders.filter((o) => o.status === 'Pending').length;
+          const preparingCount = allOrders.filter((o) => o.status === 'Preparing').length;
+          const readyCount = allOrders.filter((o) => o.status === 'Ready').length;
+
+          const todayStr = new Date().toDateString();
+          const todayRevenue = allOrders
+            .filter((o) => new Date(o.createdAt).toDateString() === todayStr)
+            .reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+
+          const shownOrders = this.orderViewFilter === 'active' ? activeOrders : completedOrders;
+
+          container.innerHTML = `
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+              <div>
+                <h2 class="text-2xl font-extrabold text-slate-900 tracking-tight">Live POS Order Queue</h2>
+                <p class="text-sm text-slate-500 mt-0.5">Incoming customer orders appear here in real time over WebRTC.</p>
+              </div>
+              <div class="flex items-center gap-2">
+                <button type="button" id="pos-test-sound-btn" class="px-3.5 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 transition shadow-xs">
+                  Test Chime
+                </button>
+                <button type="button" id="pos-go-qr-btn" class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold transition shadow-xs">
+                  Show QR Code
+                </button>
+              </div>
+            </div>
+
+            <!-- KPI Summary Row -->
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-6">
+              <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
+                <p class="text-xs font-semibold text-amber-600 uppercase tracking-wider">Pending</p>
+                <p class="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1 tabular-nums">${pendingCount}</p>
+              </div>
+              <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
+                <p class="text-xs font-semibold text-blue-600 uppercase tracking-wider">Preparing</p>
+                <p class="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1 tabular-nums">${preparingCount}</p>
+              </div>
+              <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
+                <p class="text-xs font-semibold text-emerald-600 uppercase tracking-wider">Ready</p>
+                <p class="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1 tabular-nums">${readyCount}</p>
+              </div>
+              <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
+                <p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Today's Sales</p>
+                <p class="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1 tabular-nums">${formatPrice(todayRevenue, cur)}</p>
+              </div>
+            </div>
+
+            <!-- Active vs Completed Filter Tabs -->
+            <div class="flex items-center justify-between gap-3 mb-5 flex-wrap">
+              <div class="inline-flex p-1 rounded-xl bg-slate-200/75">
+                <button type="button" data-order-filter="active" class="px-4 py-2 rounded-lg text-sm font-semibold transition ${this.orderViewFilter === 'active' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'}">
+                  Active Orders (${activeOrders.length})
+                </button>
+                <button type="button" data-order-filter="completed" class="px-4 py-2 rounded-lg text-sm font-semibold transition ${this.orderViewFilter === 'completed' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'}">
+                  Completed (${completedOrders.length})
+                </button>
+              </div>
+
+              ${this.orderViewFilter === 'completed' && completedOrders.length > 0 ? `
+                <button type="button" id="pos-clear-completed-btn" class="text-xs font-semibold text-rose-600 hover:text-rose-700 px-3 py-2 rounded-lg hover:bg-rose-50 transition">
+                  Clear Completed History
+                </button>
+              ` : ''}
+            </div>
+
+            <!-- Order Cards Grid -->
+            ${shownOrders.length === 0 ? `
+              <div class="bg-white rounded-3xl border border-dashed border-slate-300 p-10 sm:p-14 text-center">
+                <div class="w-14 h-14 mx-auto rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mb-4">
+                  <svg class="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/>
+                  </svg>
+                </div>
+                <h3 class="text-lg font-bold text-slate-800">
+                  ${this.orderViewFilter === 'active' ? 'No active orders right now' : 'No completed orders yet'}
+                </h3>
+                <p class="mt-1.5 text-sm text-slate-500 max-w-md mx-auto">
+                  ${this.orderViewFilter === 'active'
+                    ? 'Keep this dashboard open. When customers scan your QR code and place an order, it will chime and appear here instantly.'
+                    : 'Orders marked as Completed will be archived here for your daily records.'}
+                </p>
+              </div>
+            ` : `
+              <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                ${shownOrders.map((order) => this.renderOrderCardHtml(order, cur)).join('')}
+              </div>
+            `}
+          `;
+
+          // Wire listeners
+          document.getElementById('pos-test-sound-btn').addEventListener('click', () => {
+            playNotificationChime('order');
+            showToast('Chime played!', 'info', 1800);
+          });
+          document.getElementById('pos-go-qr-btn').addEventListener('click', () => this.switchTab('qr'));
+
+          container.querySelectorAll('[data-order-filter]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              this.orderViewFilter = btn.getAttribute('data-order-filter');
+              this.renderOrdersTab();
+            });
+          });
+
+          const clearBtn = document.getElementById('pos-clear-completed-btn');
+          if (clearBtn) {
+            clearBtn.addEventListener('click', async () => {
+              const ok = await showConfirmModal({
+                title: 'Clear Completed Orders?',
+                message: 'This will permanently delete all completed orders from local history. Active orders will not be affected.',
+                confirmLabel: 'Clear History',
+                danger: true
+              });
+              if (ok) {
+                this.state.orders = this.state.orders.filter((o) => o.status !== 'Completed');
+                Storage.save(this.state);
+                this.renderOrdersTab();
+                showToast('Completed order history cleared.', 'info');
+              }
+            });
+          }
+
+          // Order status buttons & dropdowns
+          container.querySelectorAll('[data-advance-order]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const orderId = btn.getAttribute('data-advance-order');
+              const nextStatus = btn.getAttribute('data-next-status');
+              this.updateOrderStatus(orderId, nextStatus);
+            });
+          });
+
+          container.querySelectorAll('[data-status-select]').forEach((sel) => {
+            sel.addEventListener('change', () => {
+              const orderId = sel.getAttribute('data-status-select');
+              this.updateOrderStatus(orderId, sel.value);
+            });
+          });
+        }
+
+        renderOrderCardHtml(order, cur) {
+          const meta = STATUS_META[order.status] || STATUS_META.Pending;
+          return `
+            <article class="bg-white rounded-2xl border border-slate-200 shadow-xs flex flex-col justify-between overflow-hidden transition hover:shadow-md">
+              <!-- Card Top -->
+              <div class="p-4 border-b border-slate-100 flex items-start justify-between gap-3">
+                <div>
+                  <div class="flex items-center gap-2">
+                    <span class="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-extrabold tracking-wide">
+                      Table ${escapeHtml(order.tableNumber)}
+                    </span>
+                    <span class="text-sm font-bold text-slate-900 font-mono">#${escapeHtml(order.orderNumber)}</span>
+                  </div>
+                  <p class="mt-1.5 text-xs text-slate-500">
+                    ${formatTimestamp(order.createdAt)} · <span class="font-medium text-slate-600">${timeAgo(order.createdAt)}</span>
+                  </p>
+                </div>
+                <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold border ${meta.badge}">
+                  <span class="w-1.5 h-1.5 rounded-full ${meta.dot}"></span>
+                  ${meta.label}
+                </span>
+              </div>
+
+              <!-- Itemized List & Notes -->
+              <div class="p-4 flex-1">
+                <ul class="space-y-2">
+                  ${(order.items || []).map((item) => `
+                    <li class="flex items-start justify-between gap-2 text-sm">
+                      <div class="flex items-start gap-2 min-w-0">
+                        <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-800 font-bold text-xs tabular-nums shrink-0">${escapeHtml(item.qty)}×</span>
+                        <span class="text-slate-800 font-medium leading-snug">${escapeHtml(item.name)}</span>
+                      </div>
+                      <span class="text-slate-600 font-semibold tabular-nums shrink-0">${formatPrice(item.lineTotal || (item.price * item.qty), cur)}</span>
+                    </li>
+                  `).join('')}
+                </ul>
+
+                ${order.notes ? `
+                  <div class="mt-3.5 p-3 rounded-xl bg-amber-50 border border-amber-200/80 text-xs text-amber-900">
+                    <span class="font-bold uppercase tracking-wider text-[10px] text-amber-700 block mb-0.5">Special Instructions</span>
+                    ${escapeHtml(order.notes)}
+                  </div>
+                ` : ''}
+              </div>
+
+              <!-- Total & Status Controls -->
+              <div class="p-4 bg-slate-50/80 border-t border-slate-100">
+                <div class="flex items-center justify-between mb-3">
+                  <span class="text-xs font-semibold uppercase tracking-wider text-slate-500">Order Total</span>
+                  <span class="text-lg font-extrabold text-slate-900 tabular-nums">${formatPrice(order.total, cur)}</span>
+                </div>
+                <div class="flex items-center gap-2">
+                  ${meta.next ? `
+                    <button type="button" data-advance-order="${escapeHtml(order.id)}" data-next-status="${meta.next}"
+                      class="flex-1 py-2.5 px-3 rounded-xl text-xs font-bold shadow-xs transition ${meta.nextBtnClass}">
+                      ${meta.nextBtnLabel} →
+                    </button>
+                  ` : ''}
+                  <select data-status-select="${escapeHtml(order.id)}" aria-label="Change order status"
+                    class="${meta.next ? 'w-32' : 'w-full'} py-2.5 px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 outline-none focus:border-brand-500">
+                    ${ORDER_STATUSES.map((st) => `
+                      <option value="${st}" ${order.status === st ? 'selected' : ''}>${st}</option>
+                    `).join('')}
+                  </select>
+                </div>
+              </div>
+            </article>
+          `;
+        }
+
+        /* ---------------- TAB 2: MENU MANAGEMENT ---------------- */
+
+        renderMenuTab() {
+          const container = document.getElementById('dash-tab-content');
+          if (!container) return;
+
+          const cur = this.state.shop.currency;
+          const categories = this.state.categories;
+          const searchLower = this.menuSearch.trim().toLowerCase();
+
+          const filteredItems = this.state.items.filter((item) => {
+            const catMatch = this.menuCategoryFilter === 'all' || item.categoryId === this.menuCategoryFilter;
+            const searchMatch = !searchLower ||
+              item.name.toLowerCase().includes(searchLower) ||
+              (item.description || '').toLowerCase().includes(searchLower);
+            return catMatch && searchMatch;
+          });
+
+          container.innerHTML = `
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+              <div>
+                <h2 class="text-2xl font-extrabold text-slate-900 tracking-tight">Menu Management</h2>
+                <p class="text-sm text-slate-500 mt-0.5">Changes save locally and sync live to connected customer devices.</p>
+              </div>
+              <button type="button" id="menu-add-item-btn" class="px-4 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold shadow-sm transition flex items-center justify-center gap-2">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"/></svg>
+                Add Menu Item
+              </button>
+            </div>
+
+            <!-- Categories Management Card -->
+            <section class="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 mb-6 shadow-xs">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
+                <h3 class="text-sm font-bold text-slate-900 uppercase tracking-wider">Categories (${categories.length})</h3>
+                <form id="add-category-form" class="flex items-center gap-2 w-full sm:w-auto">
+                  <input type="text" id="new-category-input" placeholder="New category name..." maxlength="40"
+                    class="flex-1 sm:w-56 px-3.5 py-2 rounded-xl border border-slate-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-100 outline-none text-sm" />
+                  <button type="submit" class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition shrink-0">
+                    + Add
+                  </button>
+                </form>
+              </div>
+
+              ${categories.length === 0 ? `
+                <p class="text-xs text-slate-500 py-2">No categories yet. Add a category like "Starters", "Mains", or "Drinks" to organize your menu.</p>
+              ` : `
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" data-cat-filter="all" class="px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition ${this.menuCategoryFilter === 'all' ? 'bg-brand-600 text-white border-brand-600' : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'}">
+                    All (${this.state.items.length})
+                  </button>
+                  ${categories.map((cat) => {
+                    const count = this.state.items.filter((i) => i.categoryId === cat.id).length;
+                    const active = this.menuCategoryFilter === cat.id;
+                    return `
+                      <div class="inline-flex items-center rounded-xl border overflow-hidden ${active ? 'bg-brand-600 text-white border-brand-600' : 'bg-slate-50 text-slate-700 border-slate-200'}">
+                        <button type="button" data-cat-filter="${escapeHtml(cat.id)}" class="px-3 py-1.5 text-xs font-semibold">
+                          ${escapeHtml(cat.name)} (${count})
+                        </button>
+                        <button type="button" data-delete-cat="${escapeHtml(cat.id)}" title="Delete category"
+                          class="px-2 py-1.5 text-xs opacity-70 hover:opacity-100 hover:bg-black/10 transition">
+                          ×
+                        </button>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              `}
+            </section>
+
+            <!-- Search Bar -->
+            <div class="mb-5">
+              <div class="relative max-w-md">
+                <svg class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/>
+                </svg>
+                <input type="text" id="menu-search-input" value="${escapeHtml(this.menuSearch)}" placeholder="Search menu items..."
+                  class="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white border border-slate-200 focus:border-brand-500 focus:ring-2 focus:ring-brand-100 outline-none text-sm" />
+              </div>
+            </div>
+
+            <!-- Menu Items Grid -->
+            ${filteredItems.length === 0 ? `
+              <div class="bg-white rounded-3xl border border-dashed border-slate-300 p-10 text-center">
+                <p class="text-base font-bold text-slate-800">
+                  ${this.state.items.length === 0 ? 'Your menu is currently empty' : 'No matching menu items'}
+                </p>
+                <p class="mt-1 text-sm text-slate-500">
+                  ${this.state.items.length === 0 ? 'Click "Add Menu Item" to create your first dish or drink.' : 'Try clearing your search or switching category filter.'}
+                </p>
+              </div>
+            ` : `
+              <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                ${filteredItems.map((item) => {
+                  const cat = categories.find((c) => c.id === item.categoryId);
+                  return `
+                    <div class="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col justify-between ${item.available ? '' : 'opacity-70'}">
+                      <div class="p-4 flex gap-3.5">
+                        ${item.imageUrl ? `
+                          <div class="w-20 h-20 rounded-xl bg-slate-100 border border-slate-200 overflow-hidden shrink-0">
+                            <img src="${escapeHtml(item.imageUrl)}" alt="${escapeHtml(item.name)}"
+                              class="w-full h-full object-cover"
+                              onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
+                            <div style="display:none" class="w-full h-full items-center justify-center text-slate-400 text-xs font-semibold">No img</div>
+                          </div>
+                        ` : `
+                          <div class="w-20 h-20 rounded-xl bg-orange-50 border border-orange-100 flex items-center justify-center text-brand-500 shrink-0">
+                            <svg class="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
+                          </div>
+                        `}
+                        <div class="min-w-0 flex-1">
+                          <div class="flex items-start justify-between gap-2">
+                            <h4 class="font-bold text-slate-900 text-sm leading-snug">${escapeHtml(item.name)}</h4>
+                            <span class="font-extrabold text-brand-600 text-sm tabular-nums shrink-0">${formatPrice(item.price, cur)}</span>
+                          </div>
+                          <span class="inline-block mt-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[11px] font-semibold">
+                            ${escapeHtml(cat ? cat.name : 'Uncategorized')}
+                          </span>
+                          <p class="mt-1.5 text-xs text-slate-500 line-clamp-2 leading-relaxed">${escapeHtml(item.description || 'No description')}</p>
+                        </div>
+                      </div>
+
+                      <div class="px-4 py-3 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2">
+                        <label class="inline-flex items-center gap-2 cursor-pointer select-none">
+                          <input type="checkbox" data-toggle-avail="${escapeHtml(item.id)}" ${item.available ? 'checked' : ''}
+                            class="w-4 h-4 accent-emerald-600 rounded cursor-pointer" />
+                          <span class="text-xs font-semibold ${item.available ? 'text-emerald-700' : 'text-slate-500'}">
+                            ${item.available ? 'Available' : 'Sold Out'}
+                          </span>
+                        </label>
+                        <div class="flex items-center gap-1.5">
+                          <button type="button" data-edit-item="${escapeHtml(item.id)}" class="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition">
+                            Edit
+                          </button>
+                          <button type="button" data-delete-item="${escapeHtml(item.id)}" class="px-2.5 py-1.5 rounded-lg bg-white border border-rose-200 hover:bg-rose-50 text-xs font-semibold text-rose-600 transition">
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            `}
+          `;
+
+          // Wire Add Category
+          document.getElementById('add-category-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const input = document.getElementById('new-category-input');
+            const name = input.value.trim();
+            if (!name) return;
+            if (this.state.categories.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
+              showToast('A category with that name already exists.', 'warning');
+              return;
+            }
+            this.state.categories.push({ id: generateId('cat'), name });
+            Storage.save(this.state);
+            this.broadcastMenuUpdate();
+            this.renderMenuTab();
+            showToast('Category "' + name + '" created.', 'success', 2200);
+          });
+
+          // Wire Category Filters
+          container.querySelectorAll('[data-cat-filter]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              this.menuCategoryFilter = btn.getAttribute('data-cat-filter');
+              this.renderMenuTab();
+            });
+          });
+
+          // Wire Category Deletion
+          container.querySelectorAll('[data-delete-cat]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const catId = btn.getAttribute('data-delete-cat');
+              const cat = this.state.categories.find((c) => c.id === catId);
+              if (!cat) return;
+              const itemsInCat = this.state.items.filter((i) => i.categoryId === catId).length;
+              const ok = await showConfirmModal({
+                title: 'Delete Category "' + cat.name + '"?',
+                message: itemsInCat > 0
+                  ? 'This category contains ' + itemsInCat + ' menu item(s). Those items will remain on your menu as Uncategorized.'
+                  : 'Are you sure you want to delete this category?',
+                confirmLabel: 'Delete Category',
+                danger: true
+              });
+              if (ok) {
+                this.state.categories = this.state.categories.filter((c) => c.id !== catId);
+                this.state.items.forEach((i) => {
+                  if (i.categoryId === catId) i.categoryId = '';
+                });
+                if (this.menuCategoryFilter === catId) this.menuCategoryFilter = 'all';
+                Storage.save(this.state);
+                this.broadcastMenuUpdate();
+                this.renderMenuTab();
+                showToast('Category deleted.', 'info');
+              }
+            });
+          });
+
+          // Wire Search
+          const searchInput = document.getElementById('menu-search-input');
+          searchInput.addEventListener('input', (e) => {
+            this.menuSearch = e.target.value;
+            this.renderMenuTab();
+            // Restore focus & cursor at end
+            const refreshed = document.getElementById('menu-search-input');
+            if (refreshed) {
+              refreshed.focus();
+              refreshed.setSelectionRange(refreshed.value.length, refreshed.value.length);
+            }
+          });
+
+          // Wire Add / Edit / Delete / Availability Toggle
+          document.getElementById('menu-add-item-btn').addEventListener('click', () => this.openItemFormModal(null));
+
+          container.querySelectorAll('[data-toggle-avail]').forEach((chk) => {
+            chk.addEventListener('change', () => {
+              const id = chk.getAttribute('data-toggle-avail');
+              const item = this.state.items.find((i) => i.id === id);
+              if (!item) return;
+              item.available = chk.checked;
+              Storage.save(this.state);
+              this.broadcastMenuUpdate();
+              this.renderMenuTab();
+              showToast('"' + item.name + '" marked ' + (item.available ? 'Available' : 'Sold Out') + '.', 'info', 2000);
+            });
+          });
+
+          container.querySelectorAll('[data-edit-item]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const item = this.state.items.find((i) => i.id === btn.getAttribute('data-edit-item'));
+              if (item) this.openItemFormModal(item);
+            });
+          });
+
+          container.querySelectorAll('[data-delete-item]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const id = btn.getAttribute('data-delete-item');
+              const item = this.state.items.find((i) => i.id === id);
+              if (!item) return;
+              const ok = await showConfirmModal({
+                title: 'Delete Menu Item?',
+                message: 'Are you sure you want to remove "' + item.name + '" from your menu?',
+                confirmLabel: 'Delete Item',
+                danger: true
+              });
+              if (ok) {
+                this.state.items = this.state.items.filter((i) => i.id !== id);
+                Storage.save(this.state);
+                this.broadcastMenuUpdate();
+                this.renderMenuTab();
+                showToast('Menu item deleted.', 'info');
+              }
+            });
+          });
+        }
+
+        openItemFormModal(existingItem) {
+          const isEdit = Boolean(existingItem);
+          const item = existingItem || {
+            name: '',
+            categoryId: this.state.categories[0] ? this.state.categories[0].id : '',
+            price: '',
+            description: '',
+            imageUrl: '',
+            available: true
+          };
+
+          const root = openModal(`
+            <div class="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+              <h3 class="text-lg font-bold text-slate-900">${isEdit ? 'Edit Menu Item' : 'Add Menu Item'}</h3>
+              <button type="button" id="item-modal-close" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+              </button>
+            </div>
+            <form id="item-editor-form" class="p-6 space-y-4 overflow-y-auto">
+              <div>
+                <label class="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">Item Name *</label>
+                <input type="text" id="item-f-name" required maxlength="80" value="${escapeHtml(item.name)}" placeholder="e.g. Spicy Tuna Roll"
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-100 outline-none text-sm" />
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label class="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">Category</label>
+                  <select id="item-f-cat" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white focus:border-brand-500 outline-none text-sm">
+                    <option value="">Uncategorized</option>
+                    ${this.state.categories.map((c) => `
+                      <option value="${escapeHtml(c.id)}" ${item.categoryId === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>
+                    `).join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">Price (${escapeHtml(this.state.shop.currency)}) *</label>
+                  <input type="number" id="item-f-price" required min="0" step="0.01" value="${item.price !== '' ? escapeHtml(item.price) : ''}" placeholder="12.50"
+                    class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-100 outline-none text-sm" />
+                </div>
+              </div>
+
+              <div>
+                <label class="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">Description</label>
+                <textarea id="item-f-desc" rows="2" maxlength="240" placeholder="Ingredients, portion size, or dietary info..."
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-100 outline-none text-sm resize-none">${escapeHtml(item.description)}</textarea>
+              </div>
+
+              <div>
+                <label class="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">Image URL (Optional)</label>
+                <input type="url" id="item-f-img" value="${escapeHtml(item.imageUrl)}" placeholder="https://example.com/dish.jpg"
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-100 outline-none text-sm" />
+              </div>
+
+              <label class="flex items-center gap-2.5 pt-1 cursor-pointer select-none">
+                <input type="checkbox" id="item-f-avail" ${item.available !== false ? 'checked' : ''} class="w-4 h-4 accent-brand-600 rounded" />
+                <span class="text-sm font-semibold text-slate-800">Available for customers to order</span>
+              </label>
+
+              <div class="pt-3 flex items-center justify-end gap-3 border-t border-slate-100">
+                <button type="button" id="item-modal-cancel" class="px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition">Cancel</button>
+                <button type="submit" class="px-5 py-2.5 rounded-xl text-sm font-bold text-white bg-brand-600 hover:bg-brand-700 shadow-sm transition">
+                  ${isEdit ? 'Save Changes' : 'Add Item'}
+                </button>
+              </div>
+            </form>
+          `, { maxWidth: 'max-w-lg' });
+
+          root.querySelector('#item-modal-close').addEventListener('click', closeModal);
+          root.querySelector('#item-modal-cancel').addEventListener('click', closeModal);
+          root.querySelector('#item-editor-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const name = root.querySelector('#item-f-name').value.trim();
+            const categoryId = root.querySelector('#item-f-cat').value;
+            const price = parseFloat(root.querySelector('#item-f-price').value);
+            const description = root.querySelector('#item-f-desc').value.trim();
+            const imageUrl = root.querySelector('#item-f-img').value.trim();
+            const available = root.querySelector('#item-f-avail').checked;
+
+            if (!name || isNaN(price) || price < 0) {
+              showToast('Please enter a valid name and price.', 'warning');
+              return;
+            }
+
+            if (isEdit) {
+              existingItem.name = name;
+              existingItem.categoryId = categoryId;
+              existingItem.price = Number(price.toFixed(2));
+              existingItem.description = description;
+              existingItem.imageUrl = imageUrl;
+              existingItem.available = available;
+            } else {
+              this.state.items.push({
+                id: generateId('item'),
+                name,
+                categoryId,
+                price: Number(price.toFixed(2)),
+                description,
+                imageUrl,
+                available
+              });
+            }
+
+            Storage.save(this.state);
+            this.broadcastMenuUpdate();
+            closeModal();
+            this.renderMenuTab();
+            showToast(isEdit ? 'Menu item updated.' : 'Menu item added.', 'success', 2200);
+          });
+        }
+
+        /* ---------------- TAB 3: QR CODE GENERATOR & SHARE ---------------- */
+
+        renderQrTab() {
+          const container = document.getElementById('dash-tab-content');
+          if (!container) return;
+
+          const orderUrl = getOrderingUrl(this.state.shop.id);
+          const envNotice = getEnvironmentNotice();
+
+          container.innerHTML = `
+            <div class="mb-6">
+              <h2 class="text-2xl font-extrabold text-slate-900 tracking-tight">Customer QR Code & Link</h2>
+              <p class="text-sm text-slate-500 mt-0.5">Place this QR code on your tables so guests can scan and order directly to this POS.</p>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <!-- QR Preview Card -->
+              <div class="lg:col-span-6 bg-white rounded-3xl border border-slate-200 shadow-xs p-6 sm:p-8 flex flex-col items-center text-center">
+                <div class="flex items-center gap-2.5 mb-2">
+                  ${renderLogoHtml(this.state.shop.logo, this.state.shop.name, 'w-10 h-10')}
+                  <h3 class="text-xl font-extrabold text-slate-900">${escapeHtml(this.state.shop.name)}</h3>
+                </div>
+                <p class="text-xs font-semibold uppercase tracking-widest text-brand-600 mb-5">Scan to View Menu & Order</p>
+
+                <div class="p-5 rounded-2xl bg-white border-2 border-slate-900 shadow-md inline-block">
+                  <div id="qr-code-container" class="w-[220px] h-[220px] flex items-center justify-center"></div>
+                </div>
+
+                <p class="mt-4 text-xs text-slate-500">
+                  Tables 1 – ${escapeHtml(this.state.shop.tableCount)} · Instant WebRTC Ordering
+                </p>
+
+                <div class="mt-6 w-full grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button type="button" id="qr-download-btn" class="py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold transition flex items-center justify-center gap-2">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
+                    Download Poster PNG
+                  </button>
+                  <button type="button" id="qr-print-btn" class="py-3 px-4 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-sm font-bold transition flex items-center justify-center gap-2">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/></svg>
+                    Print QR Table Card
+                  </button>
+                </div>
+              </div>
+
+              <!-- Link & Host Status Panel -->
+              <div class="lg:col-span-6 space-y-5">
+                <!-- Live Host Status Card -->
+                <div id="qr-host-status-card" class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs"></div>
+
+                <!-- Copyable Ordering Link -->
+                <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
+                  <label class="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">Direct Ordering URL</label>
+                  <div class="flex flex-col sm:flex-row gap-2">
+                    <input type="text" readonly id="qr-url-input" value="${escapeHtml(orderUrl)}"
+                      class="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-mono text-slate-700 outline-none select-all" />
+                    <button type="button" id="qr-copy-link-btn" class="px-4 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold transition shrink-0">
+                      Copy Link
+                    </button>
+                  </div>
+                  <div class="mt-3 flex flex-wrap gap-2">
+                    <button type="button" id="qr-open-tab-btn" class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold transition">
+                      Open Customer View in New Tab ↗
+                    </button>
+                  </div>
+                </div>
+
+                ${envNotice.isLocalOnly ? `
+                  <div class="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed">
+                    <p class="font-bold text-amber-950 mb-1">Local Testing Notice</p>
+                    <p>${escapeHtml(envNotice.text)}</p>
+                  </div>
+                ` : ''}
+
+                <div class="p-4 rounded-2xl bg-slate-100/80 border border-slate-200 text-xs text-slate-600 leading-relaxed">
+                  <p class="font-bold text-slate-800 mb-1">How Serverless WebRTC Works</p>
+                  <p>Keep this Dashboard tab open while your restaurant is serving. Customers connect directly to your Peer ID (<code class="font-mono bg-white px-1 py-0.5 rounded">${escapeHtml(this.state.shop.id)}</code>) using Cloudflare's STUN server (<code class="font-mono bg-white px-1 py-0.5 rounded">stun:stun.cloudflare.com:3478</code>) with zero backend server.</p>
+                </div>
+              </div>
+            </div>
+          `;
+
+          // Render QR Code via qrcode.js
+          const qrBox = document.getElementById('qr-code-container');
+          if (typeof QRCode !== 'undefined') {
+            qrBox.innerHTML = '';
+            try {
+              new QRCode(qrBox, {
+                text: orderUrl,
+                width: 220,
+                height: 220,
+                colorDark: '#0f172a',
+                colorLight: '#ffffff',
+                correctLevel: QRCode.CorrectLevel.M
+              });
+            } catch (err) {
+              qrBox.innerHTML = '<p class="text-xs text-rose-600 p-4">Could not render QR code: ' + escapeHtml(err.message) + '</p>';
+            }
+          } else {
+            qrBox.innerHTML = '<p class="text-xs text-rose-600 p-4">QRCode library unavailable offline.</p>';
+          }
+
+          this.renderQrStatusCard();
+
+          // Copy Link Button
+          document.getElementById('qr-copy-link-btn').addEventListener('click', (e) => {
+            const ok = copyToClipboard(orderUrl);
+            if (ok) {
+              e.target.textContent = 'Copied!';
+              showToast('Customer ordering link copied to clipboard.', 'success', 2200);
+              setTimeout(() => { e.target.textContent = 'Copy Link'; }, 2000);
+            } else {
+              showToast('Could not copy automatically — select the URL text box to copy.', 'warning');
+            }
+          });
+
+          // Open Customer View
+          document.getElementById('qr-open-tab-btn').addEventListener('click', () => {
+            const win = window.open(orderUrl, '_blank', 'noopener');
+            if (!win) showToast('Popup blocked — use Copy Link and open in a new tab.', 'info');
+          });
+
+          // Download Branded Poster PNG
+          document.getElementById('qr-download-btn').addEventListener('click', () => {
+            this.downloadBrandedQrPng();
+          });
+
+          // Print Table Card
+          document.getElementById('qr-print-btn').addEventListener('click', () => {
+            this.printQrPoster();
+          });
+        }
+
+        renderQrStatusCard() {
+          const card = document.getElementById('qr-host-status-card');
+          if (!card) return;
+          const badgeMap = {
+            online: { text: 'Online & Accepting Orders', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200', dot: 'bg-emerald-500' },
+            connecting: { text: 'Connecting to WebRTC...', cls: 'bg-amber-100 text-amber-800 border-amber-200', dot: 'bg-amber-500 animate-pulse' },
+            offline: { text: 'Offline', cls: 'bg-rose-100 text-rose-800 border-rose-200', dot: 'bg-rose-500' },
+            error: { text: 'Connection Error', cls: 'bg-rose-100 text-rose-800 border-rose-200', dot: 'bg-rose-500' }
+          };
+          const b = badgeMap[this.peerStatus] || badgeMap.offline;
+
+          card.innerHTML = `
+            <div class="flex items-center justify-between gap-3 flex-wrap">
+              <div>
+                <p class="text-xs font-bold uppercase tracking-wider text-slate-500">Host Connection Status</p>
+                <div class="mt-2 inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold border ${b.cls}">
+                  <span class="w-2 h-2 rounded-full ${b.dot}"></span>
+                  ${b.text}
+                </div>
+              </div>
+              ${this.peerStatus !== 'online' ? `
+                <button type="button" id="qr-reconnect-btn" class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition">
+                  Reconnect
+                </button>
+              ` : `
+                <div class="text-right">
+                  <p class="text-xs text-slate-500">Connected Guests</p>
+                  <p class="text-lg font-extrabold text-slate-900 tabular-nums">${this.connections.size}</p>
+                </div>
+              `}
+            </div>
+            <p class="mt-3 text-xs text-slate-500">Restaurant Peer ID: <code class="font-mono font-bold text-slate-800 bg-slate-100 px-1.5 py-0.5 rounded">${escapeHtml(this.state.shop.id)}</code></p>
+          `;
+
+          const btn = document.getElementById('qr-reconnect-btn');
+          if (btn) btn.addEventListener('click', () => this.initHostPeer());
+        }
+
+        getQrSourceCanvasOrImg() {
+          const qrBox = document.getElementById('qr-code-container');
+          if (!qrBox) return null;
+          return qrBox.querySelector('canvas') || qrBox.querySelector('img');
+        }
+
+        downloadBrandedQrPng() {
+          const src = this.getQrSourceCanvasOrImg();
+          if (!src) {
+            showToast('QR code is not ready yet.', 'warning');
+            return;
+          }
+          try {
+            const canvas = document.createElement('canvas');
+            canvas.width = 640;
+            canvas.height = 820;
+            const ctx = canvas.getContext('2d');
+
+            // White background with clean outer border
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            ctx.strokeStyle = '#e2e8f0';
+            ctx.lineWidth = 12;
+            ctx.strokeRect(20, 20, canvas.width - 40, canvas.height - 40);
+
+            // Top accent bar
+            ctx.fillStyle = '#ea580c';
+            ctx.fillRect(20, 20, canvas.width - 40, 18);
+
+            // Restaurant Name
+            ctx.fillStyle = '#0f172a';
+            ctx.font = '800 38px Inter, system-ui, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText(this.state.shop.name.slice(0, 28), canvas.width / 2, 115);
+
+            // Subtitle
+            ctx.fillStyle = '#ea580c';
+            ctx.font = '700 20px Inter, system-ui, sans-serif';
+            ctx.fillText('SCAN TO VIEW MENU & ORDER', canvas.width / 2, 158);
+
+            // QR Code Frame
+            ctx.strokeStyle = '#0f172a';
+            ctx.lineWidth = 6;
+            ctx.strokeRect(130, 195, 380, 380);
+            ctx.drawImage(src, 155, 220, 330, 330);
+
+            // Footer instructions
+            ctx.fillStyle = '#475569';
+            ctx.font = '500 20px Inter, system-ui, sans-serif';
+            ctx.fillText('Point your phone camera at the QR code', canvas.width / 2, 640);
+            ctx.fillText('and enter your table number to order.', canvas.width / 2, 672);
+
+            ctx.fillStyle = '#94a3b8';
+            ctx.font = '600 16px monospace';
+            ctx.fillText('Shop ID: ' + this.state.shop.id, canvas.width / 2, 745);
+
+            const link = document.createElement('a');
+            const slug = this.state.shop.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'restaurant';
+            link.download = slug + '-qr-poster.png';
+            link.href = canvas.toDataURL('image/png');
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            showToast('QR poster PNG downloaded.', 'success', 2200);
+          } catch (err) {
+            showToast('Failed to generate PNG: ' + err.message, 'error');
+          }
+        }
+
+        printQrPoster() {
+          const src = this.getQrSourceCanvasOrImg();
+          if (!src) {
+            showToast('QR code is not ready yet.', 'warning');
+            return;
+          }
+          const dataUrl = src.tagName === 'CANVAS' ? src.toDataURL('image/png') : src.src;
+          const printArea = document.getElementById('print-area');
+          printArea.innerHTML = `
+            <div style="border: 4px solid #0f172a; border-radius: 24px; padding: 48px 56px; text-align: center; max-width: 480px; width: 100%; font-family: Inter, sans-serif;">
+              <div style="font-size: 32px; font-weight: 800; color: #0f172a; margin-bottom: 8px;">${escapeHtml(this.state.shop.name)}</div>
+              <div style="font-size: 14px; font-weight: 700; letter-spacing: 0.14em; color: #ea580c; text-transform: uppercase; margin-bottom: 28px;">Scan to Order From Your Table</div>
+              <img src="${dataUrl}" alt="Order QR Code" style="width: 280px; height: 280px; margin: 0 auto; display: block;" />
+              <div style="margin-top: 24px; font-size: 15px; color: #475569; line-height: 1.5;">
+                Open your phone camera, scan this code, and place your order directly to our kitchen.
+              </div>
+              <div style="margin-top: 16px; font-size: 12px; color: #94a3b8; font-family: monospace;">ID: ${escapeHtml(this.state.shop.id)}</div>
+            </div>
+          `;
+          window.print();
+        }
+
+        /* ---------------- TAB 4: SHOP SETTINGS & BACKUP ---------------- */
+
+        renderSettingsTab() {
+          const container = document.getElementById('dash-tab-content');
+          if (!container) return;
+
+          const shop = this.state.shop;
+          const usageKB = Storage.getUsageKB();
+
+          container.innerHTML = `
+            <div class="mb-6">
+              <h2 class="text-2xl font-extrabold text-slate-900 tracking-tight">Shop Settings & Backup</h2>
+              <p class="text-sm text-slate-500 mt-0.5">Configure your restaurant profile, logo, table count, and local JSON backups.</p>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <!-- Shop Profile Form -->
+              <form id="shop-settings-form" class="lg:col-span-7 bg-white rounded-3xl border border-slate-200 shadow-xs p-6 space-y-5">
+                <h3 class="text-base font-bold text-slate-900 border-b border-slate-100 pb-3">Restaurant Profile</h3>
+
+                <div>
+                  <label class="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">Restaurant Name *</label>
+                  <input type="text" id="set-shop-name" required maxlength="60" value="${escapeHtml(shop.name)}"
+                    class="w-full px-4 py-2.5 rounded-xl border border-slate-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-100 outline-none text-sm" />
+                </div>
+
+                <div>
+                  <label class="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">Description / Tagline</label>
+                  <textarea id="set-shop-desc" rows="2" maxlength="200"
+                    class="w-full px-4 py-2.5 rounded-xl border border-slate-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-100 outline-none text-sm resize-none">${escapeHtml(shop.description)}</textarea>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label class="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">Number of Tables *</label>
+                    <input type="number" id="set-shop-tables" required min="1" max="500" value="${escapeHtml(shop.tableCount)}"
+                      class="w-full px-4 py-2.5 rounded-xl border border-slate-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-100 outline-none text-sm" />
+                    <p class="mt-1 text-[11px] text-slate-400">Customers validate table numbers from 1 to this limit.</p>
+                  </div>
+                  <div>
+                    <label class="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">Currency Symbol</label>
+                    <input type="text" id="set-shop-currency" maxlength="4" value="${escapeHtml(shop.currency)}" placeholder="$"
+                      class="w-full px-4 py-2.5 rounded-xl border border-slate-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-100 outline-none text-sm" />
+                  </div>
+                </div>
+
+                <!-- Logo Section (URL + Local File Upload Compressed Base64) -->
+                <div class="pt-2 border-t border-slate-100">
+                  <label class="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-3">Restaurant Logo</label>
+                  <div class="flex flex-col sm:flex-row items-start gap-4">
+                    <div id="set-logo-preview">${renderLogoHtml(shop.logo, shop.name, 'w-20 h-20')}</div>
+                    <div class="flex-1 w-full space-y-3">
+                      <div>
+                        <label class="block text-[11px] font-semibold text-slate-500 mb-1">Option A: Paste Image URL</label>
+                        <input type="text" id="set-logo-url" value="${shop.logo && !shop.logo.startsWith('data:') ? escapeHtml(shop.logo) : ''}"
+                          placeholder="https://example.com/logo.png"
+                          class="w-full px-3.5 py-2 rounded-xl border border-slate-300 focus:border-brand-500 outline-none text-xs" />
+                      </div>
+                      <div>
+                        <label class="block text-[11px] font-semibold text-slate-500 mb-1">Option B: Upload Local Image (Auto-Compressed)</label>
+                        <div class="flex flex-wrap items-center gap-2">
+                          <label class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold cursor-pointer transition">
+                            Choose Image File
+                            <input type="file" id="set-logo-file" accept="image/*" class="hidden" />
+                          </label>
+                          <button type="button" id="set-logo-clear" class="px-3 py-2 rounded-xl text-xs font-semibold text-rose-600 hover:bg-rose-50 transition">
+                            Remove Logo
+                          </button>
+                        </div>
+                        <p id="set-logo-status" class="mt-1.5 text-[11px] text-slate-400">
+                          ${shop.logo && shop.logo.startsWith('data:') ? 'Using uploaded compressed local image (' + Math.round((shop.logo.length * 3) / 4 / 1024) + ' KB).' : 'Uploads are automatically resized to 240px and compressed for localStorage.'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pt-3 flex items-center justify-end">
+                  <button type="submit" class="px-6 py-3 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold shadow-sm transition">
+                    Save Shop Settings
+                  </button>
+                </div>
+              </form>
+
+              <!-- Backup, Export/Import & Danger Zone -->
+              <div class="lg:col-span-5 space-y-5">
+                <!-- JSON Backup & Restore -->
+                <div class="bg-white rounded-3xl border border-slate-200 shadow-xs p-6">
+                  <h3 class="text-base font-bold text-slate-900">Backup & Restore (JSON)</h3>
+                  <p class="mt-1 text-xs text-slate-500 leading-relaxed">
+                    Export your entire shop configuration, menu, and order history as a JSON file, or restore a backup onto another browser/device.
+                  </p>
+
+                  <div class="mt-4 p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs">
+                    <span class="font-semibold text-slate-600">Local Storage Used</span>
+                    <span class="font-mono font-bold text-slate-900">${usageKB} KB / ~5,000 KB</span>
+                  </div>
+
+                  <div class="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <button type="button" id="btn-export-json" class="py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition flex items-center justify-center gap-2">
+                      <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
+                      Export JSON
+                    </button>
+                    <label class="py-2.5 px-4 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold transition flex items-center justify-center gap-2 cursor-pointer">
+                      <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"/></svg>
+                      Import JSON
+                      <input type="file" id="input-import-json" accept="application/json,.json" class="hidden" />
+                    </label>
+                  </div>
+                </div>
+
+                <!-- Peer ID & Reset Tools -->
+                <div class="bg-white rounded-3xl border border-slate-200 shadow-xs p-6 space-y-4">
+                  <h3 class="text-base font-bold text-slate-900">Shop ID & Reset</h3>
+                  <div class="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                    <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Current Persistent Restaurant ID</p>
+                    <p class="mt-0.5 text-sm font-mono font-bold text-slate-900">${escapeHtml(shop.id)}</p>
+                  </div>
+
+                  <div class="space-y-2.5">
+                    <button type="button" id="btn-regen-id" class="w-full py-2.5 px-4 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-xs font-bold transition text-left flex items-center justify-between">
+                      <span>Generate New Restaurant ID</span>
+                      <span class="text-[11px] opacity-75">Changes QR link</span>
+                    </button>
+                    <button type="button" id="btn-reset-demo" class="w-full py-2.5 px-4 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-bold transition text-left flex items-center justify-between">
+                      <span>Reset Shop to Demo Defaults</span>
+                      <span class="text-[11px] opacity-75">Clears all data</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          `;
+
+          // Track pending logo value before form submit
+          let draftLogo = shop.logo || '';
+          const previewEl = document.getElementById('set-logo-preview');
+          const urlInput = document.getElementById('set-logo-url');
+          const fileInput = document.getElementById('set-logo-file');
+          const statusEl = document.getElementById('set-logo-status');
+
+          urlInput.addEventListener('input', () => {
+            draftLogo = urlInput.value.trim();
+            previewEl.innerHTML = renderLogoHtml(draftLogo, document.getElementById('set-shop-name').value, 'w-20 h-20');
+            statusEl.textContent = draftLogo ? 'Using external logo URL.' : 'No logo set (initials badge will be shown).';
+          });
+
+          fileInput.addEventListener('change', async (e) => {
+            const file = e.target.files && e.target.files[0];
+            if (!file) return;
+            statusEl.textContent = 'Compressing image...';
+            try {
+              const result = await compressImageFile(file, 240, 0.78);
+              draftLogo = result.dataUrl;
+              urlInput.value = '';
+              previewEl.innerHTML = renderLogoHtml(draftLogo, document.getElementById('set-shop-name').value, 'w-20 h-20');
+              statusEl.textContent = 'Ready to save! Compressed to ' + result.sizeKB + ' KB.';
+              showToast('Logo compressed (' + result.sizeKB + ' KB). Click "Save Shop Settings" to apply.', 'success', 3000);
+            } catch (err) {
+              statusEl.textContent = err.message;
+              showToast(err.message, 'error', 4500);
+            } finally {
+              fileInput.value = '';
+            }
+          });
+
+          document.getElementById('set-logo-clear').addEventListener('click', () => {
+            draftLogo = '';
+            urlInput.value = '';
+            previewEl.innerHTML = renderLogoHtml('', document.getElementById('set-shop-name').value, 'w-20 h-20');
+            statusEl.textContent = 'Logo removed. Click "Save Shop Settings" to apply.';
+          });
+
+          // Save Shop Settings
+          document.getElementById('shop-settings-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const name = document.getElementById('set-shop-name').value.trim();
+            const description = document.getElementById('set-shop-desc').value.trim();
+            const tableCount = parseInt(document.getElementById('set-shop-tables').value, 10);
+            const currency = document.getElementById('set-shop-currency').value.trim() || '$';
+
+            if (!name) {
+              showToast('Restaurant name is required.', 'warning');
+              return;
+            }
+            if (isNaN(tableCount) || tableCount < 1 || tableCount > 500) {
+              showToast('Table count must be between 1 and 500.', 'warning');
+              return;
+            }
+
+            this.state.shop.name = name;
+            this.state.shop.description = description;
+            this.state.shop.tableCount = tableCount;
+            this.state.shop.currency = currency.slice(0, 4);
+            this.state.shop.logo = draftLogo;
+
+            const saved = Storage.save(this.state);
+            if (saved.ok) {
+              this.updateShopHeaderBranding();
+              this.broadcastMenuUpdate();
+              this.renderSettingsTab();
+              showToast('Shop settings saved and synced!', 'success', 2600);
+            }
+          });
+
+          // Export JSON
+          document.getElementById('btn-export-json').addEventListener('click', () => {
+            try {
+              const json = JSON.stringify(this.state, null, 2);
+              const blob = new Blob([json], { type: 'application/json' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              const slug = this.state.shop.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'shop';
+              const date = new Date().toISOString().slice(0, 10);
+              a.href = url;
+              a.download = 'peerbite-backup-' + slug + '-' + date + '.json';
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+              URL.revokeObjectURL(url);
+              showToast('Shop backup JSON downloaded.', 'success');
+            } catch (err) {
+              showToast('Export failed: ' + err.message, 'error');
+            }
+          });
+
+          // Import JSON
+          document.getElementById('input-import-json').addEventListener('change', (e) => {
+            const file = e.target.files && e.target.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = async (ev) => {
+              try {
+                const parsed = JSON.parse(ev.target.result);
+                if (!parsed || typeof parsed !== 'object' || !parsed.shop) {
+                  throw new Error('Invalid PeerBite backup file format.');
+                }
+                const normalized = Storage.normalize(parsed);
+                const ok = await showConfirmModal({
+                  title: 'Restore Backup "' + normalized.shop.name + '"?',
+                  message: 'This will replace your current shop settings, ' + normalized.items.length + ' menu items, and ' + normalized.orders.length + ' orders.',
+                  confirmLabel: 'Restore Backup',
+                  danger: false
+                });
+                if (!ok) return;
+
+                const oldId = this.state.shop.id;
+                const res = Storage.save(normalized);
+                if (res.ok) {
+                  this.state = normalized;
+                  this.updateShopHeaderBranding();
+                  this.updatePendingBadges();
+                  if (oldId !== normalized.shop.id) {
+                    this.initHostPeer();
+                  } else {
+                    this.broadcastMenuUpdate();
+                  }
+                  this.renderSettingsTab();
+                  showToast('Backup restored successfully!', 'success');
+                }
+              } catch (err) {
+                showToast('Import failed: ' + err.message, 'error', 5000);
+              } finally {
+                e.target.value = '';
+              }
+            };
+            reader.readAsText(file);
+          });
+
+          // Regenerate Restaurant ID
+          document.getElementById('btn-regen-id').addEventListener('click', async () => {
+            const ok = await showConfirmModal({
+              title: 'Generate New Restaurant ID?',
+              message: 'Existing printed QR codes will stop working and you will need to share the new QR code. Your menu and orders will be kept.',
+              confirmLabel: 'Generate New ID',
+              danger: false
+            });
+            if (ok) {
+              this.state.shop.id = generateRestaurantId();
+              Storage.save(this.state);
+              this.renderShell();
+              this.activeTab = 'settings';
+              this.updateNavActiveStyles();
+              this.renderSettingsTab();
+              this.initHostPeer();
+              showToast('New Restaurant ID generated: ' + this.state.shop.id, 'success');
+            }
+          });
+
+          // Reset to Demo Defaults
+          document.getElementById('btn-reset-demo').addEventListener('click', async () => {
+            const ok = await showConfirmModal({
+              title: 'Reset Entire Shop?',
+              message: 'This will wipe your current menu, logo, and order history and restore the default demo shop (keeping your current Restaurant ID).',
+              confirmLabel: 'Reset Shop',
+              danger: true
+            });
+            if (ok) {
+              this.state = createDefaultShopState(this.state.shop.id);
+              Storage.save(this.state);
+              this.updateShopHeaderBranding();
+              this.updatePendingBadges();
+              this.broadcastMenuUpdate();
+              this.renderSettingsTab();
+              showToast('Shop reset to demo defaults.', 'info');
+            }
+          });
+        }
+      }
+
+      /* ============================================================================
+         8. VIEW 3: CUSTOMER ORDERING APP (?mode=order&restaurant=<id>)
+         ============================================================================ */
+
+      class CustomerController {
+        constructor(restaurantId) {
+          this.restaurantId = (restaurantId || '').trim();
+          this.connStatus = 'connecting'; // 'invalid' | 'connecting' | 'connected' | 'error' | 'disconnected'
+          this.errorMessage = '';
+
+          // Synced Restaurant Data
+          this.shop = null;
+          this.categories = [];
+          this.items = [];
+
+          // Customer Session State
+          this.selectedCategory = 'all';
+          this.tableNumber = null;
+          this.cart = {}; // { [itemId]: qty }
+          this.notes = '';
+          this.cartDrawerOpen = false;
+          this.placingOrder = false;
+
+          // Tracked Orders placed during this session
+          this.myOrders = [];
+          this.viewingOrderId = null; // When set, shows the Live Order Confirmation / Tracking screen
+
+          // PeerJS Client State
+          this.peer = null;
+          this.conn = null;
+          this.connectTimeout = null;
+          this.orderAckTimeout = null;
+          this.isDestroyed = false;
+
+          this.restoreCustomerSession();
+        }
+
+        get sessionKey() {
+          return CUSTOMER_SESSION_PREFIX + this.restaurantId;
+        }
+
+        restoreCustomerSession() {
+          if (!this.restaurantId) return;
+          try {
+            const raw = sessionStorage.getItem(this.sessionKey);
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            if (parsed.tableNumber) this.tableNumber = parseInt(parsed.tableNumber, 10) || null;
+            if (Array.isArray(parsed.myOrders)) this.myOrders = parsed.myOrders;
+          } catch (_) {}
+        }
+
+        saveCustomerSession() {
+          if (!this.restaurantId) return;
+          try {
+            sessionStorage.setItem(this.sessionKey, JSON.stringify({
+              tableNumber: this.tableNumber,
+              myOrders: this.myOrders.slice(0, 15)
+            }));
+          } catch (_) {}
+        }
+
+        init() {
+          if (!isValidRestaurantId(this.restaurantId)) {
+            this.connStatus = 'invalid';
+            this.render();
+            return;
+          }
+          this.render();
+          this.connectToRestaurant();
+        }
+
+        destroy() {
+          this.isDestroyed = true;
+          if (this.connectTimeout) clearTimeout(this.connectTimeout);
+          if (this.orderAckTimeout) clearTimeout(this.orderAckTimeout);
+          if (this.conn) {
+            try { this.conn.close(); } catch (_) {}
+            this.conn = null;
+          }
+          if (this.peer) {
+            try { this.peer.destroy(); } catch (_) {}
+            this.peer = null;
+          }
+        }
+
+        /* ---------------- PeerJS Customer Connection ---------------- */
+
+        connectToRestaurant() {
+          if (this.isDestroyed) return;
+          if (this.connectTimeout) clearTimeout(this.connectTimeout);
+          if (this.conn) {
+            try { this.conn.close(); } catch (_) {}
+            this.conn = null;
+          }
+          if (this.peer) {
+            try { this.peer.destroy(); } catch (_) {}
+            this.peer = null;
+          }
+
+          this.connStatus = 'connecting';
+          this.errorMessage = '';
+          this.render();
+
+          if (typeof Peer === 'undefined') {
+            this.connStatus = 'error';
+            this.errorMessage = 'PeerJS failed to load. Please check your internet connection and refresh.';
+            this.render();
+            return;
+          }
+
+          // Timeout guard if Restaurant Dashboard tab is closed or unreachable
+          this.connectTimeout = setTimeout(() => {
+            if (!this.isDestroyed && this.connStatus === 'connecting') {
+              this.connStatus = 'error';
+              this.errorMessage = 'Connection timed out. Make sure the Restaurant Dashboard is open and showing "Online".';
+              this.render();
+            }
+          }, 12000);
+
+          try {
+            const peer = new Peer(undefined, PEER_CONFIG);
+            this.peer = peer;
+
+            peer.on('open', () => {
+              if (this.isDestroyed || this.peer !== peer) return;
+              const conn = peer.connect(this.restaurantId, {
+                reliable: true,
+                serialization: 'json'
+              });
+              this.conn = conn;
+
+              conn.on('open', () => {
+                if (this.isDestroyed || this.conn !== conn) return;
+                clearTimeout(this.connectTimeout);
+                this.connStatus = 'connected';
+                // Request menu + refresh any active orders from this session
+                this.sendToHost({ type: 'GET_MENU' });
+                this.myOrders.forEach((o) => {
+                  if (o.status !== 'Completed') {
+                    this.sendToHost({ type: 'GET_ORDER_STATUS', payload: { orderId: o.id } });
+                  }
+                });
+                this.render();
+              });
+
+              conn.on('data', (msg) => {
+                if (this.isDestroyed || this.conn !== conn) return;
+                this.handleHostMessage(msg);
+              });
+
+              conn.on('close', () => {
+                if (this.isDestroyed || this.conn !== conn) return;
+                if (this.shop) {
+                  this.connStatus = 'disconnected';
+                  this.placingOrder = false;
+                  this.render();
+                  showToast('Disconnected from restaurant POS.', 'warning');
+                } else {
+                  this.connStatus = 'error';
+                  this.errorMessage = 'Connection closed before the menu could be loaded.';
+                  this.render();
+                }
+              });
+
+              conn.on('error', (err) => {
+                if (this.isDestroyed || this.conn !== conn) return;
+                clearTimeout(this.connectTimeout);
+                this.connStatus = this.shop ? 'disconnected' : 'error';
+                this.errorMessage = 'WebRTC channel error: ' + (err.message || 'Could not communicate with host.');
+                this.placingOrder = false;
+                this.render();
+              });
+            });
+
+            peer.on('error', (err) => {
+              if (this.isDestroyed || this.peer !== peer) return;
+              clearTimeout(this.connectTimeout);
+              console.error('[PeerBite Customer] Peer error:', err);
+              let msg = err && err.message ? err.message : 'Unable to connect to restaurant.';
+              if (err && err.type === 'peer-unavailable') {
+                msg = 'Restaurant "' + this.restaurantId + '" is currently offline. Please make sure the Restaurant Dashboard tab is open and online.';
+              } else if (err && err.type === 'network') {
+                msg = 'Network error. Please check your internet connection and tap Retry.';
+              }
+              this.connStatus = this.shop ? 'disconnected' : 'error';
+              this.errorMessage = msg;
+              this.placingOrder = false;
+              this.render();
+            });
+          } catch (err) {
+            clearTimeout(this.connectTimeout);
+            this.connStatus = 'error';
+            this.errorMessage = err.message || 'Could not start WebRTC client.';
+            this.render();
+          }
+        }
+
+        sendToHost(msg) {
+          if (!this.conn || !this.conn.open) return false;
+          try {
+            this.conn.send(msg);
+            return true;
+          } catch (err) {
+            console.warn('Send failed:', err);
+            return false;
+          }
+        }
+
+        handleHostMessage(msg) {
+          if (!msg || typeof msg !== 'object') return;
+
+          switch (msg.type) {
+            case 'MENU_DATA': {
+              const firstLoad = !this.shop;
+              const payload = msg.payload || {};
+              this.shop = payload.shop || null;
+              this.categories = Array.isArray(payload.categories) ? payload.categories : [];
+              this.items = Array.isArray(payload.items) ? payload.items : [];
+
+              // Validate persisted table number against current restaurant table count
+              if (this.tableNumber && this.shop && (this.tableNumber < 1 || this.tableNumber > this.shop.tableCount)) {
+                this.tableNumber = null;
+                this.saveCustomerSession();
+              }
+
+              // Remove any cart items that are no longer available
+              const validIds = new Set(this.items.map((i) => i.id));
+              Object.keys(this.cart).forEach((itemId) => {
+                if (!validIds.has(itemId)) {
+                  delete this.cart[itemId];
+                }
+              });
+
+              this.render();
+
+              // Prompt customer for table number cleanly on first load if not set
+              if (firstLoad && !this.tableNumber && !this.viewingOrderId) {
+                this.openTableModal(false);
+              }
+              break;
+            }
+
+            case 'ORDER_ACK': {
+              clearTimeout(this.orderAckTimeout);
+              this.placingOrder = false;
+              const order = msg.payload && msg.payload.order;
+              if (order) {
+                this.myOrders.unshift(order);
+                this.saveCustomerSession();
+                this.cart = {};
+                this.notes = '';
+                this.cartDrawerOpen = false;
+                this.viewingOrderId = order.id;
+                playNotificationChime('status');
+                showToast('Order #' + order.orderNumber + ' confirmed by kitchen!', 'success', 3500);
+                this.render();
+              }
+              break;
+            }
+
+            case 'ORDER_REJECTED': {
+              clearTimeout(this.orderAckTimeout);
+              this.placingOrder = false;
+              const reason = (msg.payload && msg.payload.reason) || 'Order could not be placed.';
+              showToast(reason, 'error', 5000);
+              this.render();
+              break;
+            }
+
+            case 'ORDER_STATUS_UPDATE': {
+              const p = msg.payload || {};
+              const target = this.myOrders.find((o) => o.id === p.orderId);
+              if (target && p.status && target.status !== p.status) {
+                target.status = p.status;
+                target.updatedAt = p.updatedAt || Date.now();
+                this.saveCustomerSession();
+                playNotificationChime('status');
+                showToast('Order #' + target.orderNumber + ' is now ' + target.status + '!', 'order', 5000);
+                this.render();
+              }
+              break;
+            }
+
+            default:
+              break;
+          }
+        }
+
+        /* ---------------- Cart & Order Actions ---------------- */
+
+        getCartStats() {
+          let count = 0;
+          let total = 0;
+          const entries = [];
+          Object.keys(this.cart).forEach((itemId) => {
+            const qty = this.cart[itemId];
+            if (qty > 0) {
+              const item = this.items.find((i) => i.id === itemId);
+              if (item) {
+                count += qty;
+                const lineTotal = Number((item.price * qty).toFixed(2));
+                total += lineTotal;
+                entries.push({ item, qty, lineTotal });
+              }
+            }
+          });
+          return { count, total: Number(total.toFixed(2)), entries };
+        }
+
+        adjustCart(itemId, delta) {
+          if (!this.tableNumber) {
+            this.openTableModal(false, () => this.adjustCart(itemId, delta));
+            return;
+          }
+          const current = this.cart[itemId] || 0;
+          const next = Math.max(0, Math.min(99, current + delta));
+          if (next === 0) {
+            delete this.cart[itemId];
+          } else {
+            this.cart[itemId] = next;
+          }
+          const stats = this.getCartStats();
+          if (stats.count === 0) {
+            this.cartDrawerOpen = false;
+          }
+          this.render();
+        }
+
+        placeOrder() {
+          if (this.placingOrder) return;
+          if (!this.tableNumber) {
+            this.openTableModal(false, () => this.placeOrder());
+            return;
+          }
+          const stats = this.getCartStats();
+          if (stats.count === 0) {
+            showToast('Add at least one item before ordering.', 'warning');
+            return;
+          }
+          if (this.connStatus !== 'connected' || !this.conn || !this.conn.open) {
+            showToast('Not connected to restaurant. Tap Reconnect first.', 'error');
+            return;
+          }
+
+          this.placingOrder = true;
+          this.render();
+
+          const payload = {
+            clientOrderId: generateId('co'),
+            tableNumber: this.tableNumber,
+            items: stats.entries.map((e) => ({
+              itemId: e.item.id,
+              name: e.item.name,
+              price: e.item.price,
+              qty: e.qty
+            })),
+            notes: this.notes.trim(),
+            total: stats.total
+          };
+
+          const sent = this.sendToHost({ type: 'PLACE_ORDER', payload });
+          if (!sent) {
+            this.placingOrder = false;
+            showToast('Could not send order. Connection may have dropped.', 'error');
+            this.render();
+            return;
+          }
+
+          clearTimeout(this.orderAckTimeout);
+          this.orderAckTimeout = setTimeout(() => {
+            if (this.placingOrder && !this.isDestroyed) {
+              this.placingOrder = false;
+              showToast('No confirmation received from the restaurant POS. Please check connection and retry.', 'error', 5500);
+              this.render();
+            }
+          }, 10000);
+        }
+
+        openTableModal(canCancel, onComplete) {
+          const maxTables = (this.shop && this.shop.tableCount) || 20;
+          const root = openModal(`
+            <form id="table-entry-form" class="p-6">
+              <div class="w-12 h-12 rounded-2xl bg-brand-100 text-brand-600 flex items-center justify-center mb-4">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"/>
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"/>
+                </svg>
+              </div>
+              <h3 class="text-xl font-extrabold text-slate-900">What's your table number?</h3>
+              <p class="mt-1.5 text-sm text-slate-500">
+                Enter your table number (<strong>1 – ${maxTables}</strong>) so ${escapeHtml(this.shop ? this.shop.name : 'the kitchen')} knows where to bring your order.
+              </p>
+
+              <div class="mt-5">
+                <input type="number" id="table-num-input" inputmode="numeric" min="1" max="${maxTables}"
+                  value="${this.tableNumber || ''}" placeholder="e.g. 4" autofocus
+                  class="w-full px-4 py-3.5 rounded-xl border-2 border-slate-200 focus:border-brand-500 outline-none text-2xl font-extrabold text-center tabular-nums" />
+                <p id="table-num-error" class="hidden mt-2 text-xs font-semibold text-rose-600 text-center"></p>
+              </div>
+
+              <div class="mt-5 flex items-center gap-3">
+                ${canCancel ? `
+                  <button type="button" id="table-modal-cancel" class="flex-1 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-bold transition">
+                    Cancel
+                  </button>
+                ` : ''}
+                <button type="submit" class="flex-1 py-3 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold shadow-sm transition">
+                  Confirm Table
+                </button>
+              </div>
+            </form>
+          `, { preventBackdropClose: !canCancel, maxWidth: 'max-w-sm' });
+
+          const input = root.querySelector('#table-num-input');
+          const errEl = root.querySelector('#table-num-error');
+          setTimeout(() => input && input.focus(), 60);
+
+          const cancelBtn = root.querySelector('#table-modal-cancel');
+          if (cancelBtn) cancelBtn.addEventListener('click', closeModal);
+
+          root.querySelector('#table-entry-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const val = parseInt(input.value, 10);
+            if (isNaN(val) || val < 1 || val > maxTables) {
+              errEl.textContent = 'Please enter a valid table number between 1 and ' + maxTables + '.';
+              errEl.classList.remove('hidden');
+              input.focus();
+              return;
+            }
+            this.tableNumber = val;
+            this.saveCustomerSession();
+            closeModal();
+            this.render();
+            if (typeof onComplete === 'function') onComplete();
+          });
+        }
+
+        /* ---------------- Customer Rendering ---------------- */
+
+        render() {
+          const app = document.getElementById('app');
+
+          // 1. Invalid Restaurant ID state
+          if (this.connStatus === 'invalid') {
+            app.innerHTML = this.renderStatusScreenHtml({
+              iconBg: 'bg-rose-100 text-rose-600',
+              iconPath: 'M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z',
+              title: 'Invalid Restaurant Link',
+              message: 'The restaurant ID in this link is missing or invalid. Please re-scan the QR code on your table or enter a valid Restaurant ID below.',
+              showIdForm: true
+            });
+            this.wireStatusScreenHandlers();
+            return;
+          }
+
+          // 2. Initial Connecting State (before menu has loaded)
+          if (this.connStatus === 'connecting' && !this.shop) {
+            app.innerHTML = `
+              <div class="min-h-screen flex items-center justify-center p-5 bg-slate-50">
+                <div class="bg-white rounded-3xl border border-slate-200 shadow-lg p-8 max-w-sm w-full text-center">
+                  <div class="w-16 h-16 mx-auto rounded-2xl bg-brand-50 border border-brand-100 flex items-center justify-center mb-5">
+                    <div class="w-8 h-8 border-4 border-brand-200 border-t-brand-600 rounded-full animate-spin"></div>
+                  </div>
+                  <h2 class="text-xl font-extrabold text-slate-900">Connecting to Kitchen...</h2>
+                  <p class="mt-2 text-sm text-slate-500 leading-relaxed">
+                    Establishing a direct WebRTC connection with <code class="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">${escapeHtml(this.restaurantId)}</code>.
+                  </p>
+                  <button type="button" id="cust-cancel-connect" class="mt-6 text-xs font-semibold text-slate-500 hover:text-slate-800">
+                    ← Back to Home
+                  </button>
+                </div>
+              </div>
+            `;
+            document.getElementById('cust-cancel-connect').addEventListener('click', () => navigateTo('landing'));
+            return;
+          }
+
+          // 3. Initial Connection Error State
+          if (this.connStatus === 'error' && !this.shop) {
+            app.innerHTML = this.renderStatusScreenHtml({
+              iconBg: 'bg-amber-100 text-amber-600',
+              iconPath: 'M18.364 5.636a9 9 0 010 12.728m0 0l-2.829-2.829m2.829 2.829L21 21M15.536 8.464a5 5 0 010 7.072m0 0l-2.829-2.829m-4.243 2.829a4.978 4.978 0 01-1.414-2.83m-1.414 5.658a9 9 0 01-2.167-9.238m7.824 2.167a1 1 0 111.414 1.414m-1.414-1.414L3 3',
+              title: 'Unable to Reach Restaurant',
+              message: this.errorMessage || 'Could not connect to the restaurant POS. Make sure the Restaurant Dashboard tab is open and online.',
+              showRetry: true
+            });
+            this.wireStatusScreenHandlers();
+            return;
+          }
+
+          // 4. Connected (or Reconnecting with cached menu) -> Render Order Tracker or Menu
+          if (!this.shop) {
+            // Waiting briefly for MENU_DATA right after conn.open
+            app.innerHTML = `
+              <div class="min-h-screen flex items-center justify-center p-5 bg-slate-50">
+                <div class="bg-white rounded-3xl border border-slate-200 shadow-lg p-8 max-w-sm w-full text-center">
+                  <div class="w-10 h-10 mx-auto border-4 border-brand-200 border-t-brand-600 rounded-full animate-spin mb-4"></div>
+                  <p class="text-sm font-bold text-slate-800">Syncing live menu...</p>
+                </div>
+              </div>
+            `;
+            return;
+          }
+
+          if (this.viewingOrderId) {
+            this.renderOrderTrackingView(app);
+          } else {
+            this.renderMenuView(app);
+          }
+        }
+
+        renderStatusScreenHtml({ iconBg, iconPath, title, message, showRetry, showIdForm }) {
+          return `
+            <div class="min-h-screen flex items-center justify-center p-5 bg-slate-50">
+              <div class="bg-white rounded-3xl border border-slate-200 shadow-xl p-7 sm:p-8 max-w-md w-full text-center">
+                <div class="w-14 h-14 mx-auto rounded-2xl ${iconBg} flex items-center justify-center mb-5">
+                  <svg class="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="${iconPath}"/>
+                  </svg>
+                </div>
+                <h2 class="text-xl font-extrabold text-slate-900">${escapeHtml(title)}</h2>
+                <p class="mt-2.5 text-sm text-slate-600 leading-relaxed">${escapeHtml(message)}</p>
+
+                ${showIdForm ? `
+                  <form id="cust-manual-id-form" class="mt-5 flex gap-2">
+                    <input type="text" id="cust-manual-id-input" placeholder="e.g. pb-a1b2c3d4"
+                      class="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-brand-500 outline-none text-sm font-mono" />
+                    <button type="submit" class="px-4 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold">Go</button>
+                  </form>
+                ` : ''}
+
+                <div class="mt-6 flex flex-col gap-2.5">
+                  ${showRetry ? `
+                    <button type="button" id="cust-retry-btn" class="w-full py-3 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold shadow-sm transition">
+                      Retry Connection
+                    </button>
+                  ` : ''}
+                  <button type="button" id="cust-go-home-btn" class="w-full py-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-bold transition">
+                    Back to Home
+                  </button>
+                </div>
+              </div>
+            </div>
+          `;
+        }
+
+        wireStatusScreenHandlers() {
+          const retryBtn = document.getElementById('cust-retry-btn');
+          if (retryBtn) retryBtn.addEventListener('click', () => this.connectToRestaurant());
+
+          const homeBtn = document.getElementById('cust-go-home-btn');
+          if (homeBtn) homeBtn.addEventListener('click', () => navigateTo('landing'));
+
+          const manualForm = document.getElementById('cust-manual-id-form');
+          if (manualForm) {
+            manualForm.addEventListener('submit', (e) => {
+              e.preventDefault();
+              const val = document.getElementById('cust-manual-id-input').value.trim();
+              if (!isValidRestaurantId(val)) {
+                showToast('Please enter a valid Restaurant ID.', 'warning');
+                return;
+              }
+              navigateTo('order', val);
+            });
+          }
+        }
+
+        /* ---------------- Customer Menu & Cart View ---------------- */
+
+        renderMenuView(app) {
+          const shop = this.shop;
+          const cur = shop.currency || '$';
+          const cartStats = this.getCartStats();
+          const activeTrackedOrders = this.myOrders.filter((o) => o.status !== 'Completed');
+
+          // Only show categories that have at least one available item (plus 'All')
+          const nonEmptyCats = this.categories.filter((c) => this.items.some((i) => i.categoryId === c.id));
+          if (this.selectedCategory !== 'all' && !nonEmptyCats.some((c) => c.id === this.selectedCategory)) {
+            this.selectedCategory = 'all';
+          }
+
+          const visibleItems = this.selectedCategory === 'all'
+            ? this.items
+            : this.items.filter((i) => i.categoryId === this.selectedCategory);
+
+          const isConnected = this.connStatus === 'connected';
+
+          app.innerHTML = `
+            <div class="min-h-screen bg-slate-50 pb-28">
+              <!-- Sticky Top Restaurant Header -->
+              <header class="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200">
+                <div class="max-w-2xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
+                  <div class="flex items-center gap-3 min-w-0">
+                    ${renderLogoHtml(shop.logo, shop.name, 'w-10 h-10')}
+                    <div class="min-w-0">
+                      <h1 class="font-extrabold text-slate-900 text-base leading-tight truncate">${escapeHtml(shop.name)}</h1>
+                      <div class="flex items-center gap-1.5 mt-0.5">
+                        <span class="w-2 h-2 rounded-full ${isConnected ? 'bg-emerald-500' : 'bg-rose-500'}"></span>
+                        <span class="text-[11px] font-semibold ${isConnected ? 'text-emerald-700' : 'text-rose-600'}">
+                          ${isConnected ? 'Live Kitchen Link' : 'Disconnected'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <button type="button" id="cust-table-pill"
+                    class="px-3.5 py-2 rounded-xl border text-xs font-bold transition shrink-0 flex items-center gap-1.5 ${this.tableNumber ? 'bg-slate-900 text-white border-slate-900 hover:bg-slate-800' : 'bg-brand-50 text-brand-700 border-brand-200 hover:bg-brand-100'}">
+                    <span>${this.tableNumber ? 'Table ' + this.tableNumber : 'Select Table'}</span>
+                    <svg class="w-3.5 h-3.5 opacity-80" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/></svg>
+                  </button>
+                </div>
+
+                ${!isConnected ? `
+                  <div class="bg-rose-50 border-t border-rose-200 px-4 py-2">
+                    <div class="max-w-2xl mx-auto flex items-center justify-between gap-2 text-xs text-rose-800">
+                      <span class="font-medium">Connection lost with restaurant POS.</span>
+                      <button type="button" id="cust-inline-reconnect" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-bold">Reconnect</button>
+                    </div>
+                  </div>
+                ` : ''}
+
+                <!-- Category Filter Pills -->
+                ${nonEmptyCats.length > 0 ? `
+                  <div class="max-w-2xl mx-auto px-4 py-2.5 flex items-center gap-2 overflow-x-auto no-scrollbar border-t border-slate-100">
+                    <button type="button" data-cust-cat="all" class="px-4 py-1.5 rounded-full text-xs font-bold whitespace-nowrap transition ${this.selectedCategory === 'all' ? 'bg-brand-600 text-white shadow-xs' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}">
+                      All Items
+                    </button>
+                    ${nonEmptyCats.map((cat) => `
+                      <button type="button" data-cust-cat="${escapeHtml(cat.id)}" class="px-4 py-1.5 rounded-full text-xs font-bold whitespace-nowrap transition ${this.selectedCategory === cat.id ? 'bg-brand-600 text-white shadow-xs' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}">
+                        ${escapeHtml(cat.name)}
+                      </button>
+                    `).join('')}
+                  </div>
+                ` : ''}
+              </header>
+
+              <!-- Main Menu Content -->
+              <main class="max-w-2xl mx-auto px-4 pt-5 space-y-5">
+                <!-- Restaurant Intro -->
+                ${shop.description ? `
+                  <p class="text-sm text-slate-600 leading-relaxed">${escapeHtml(shop.description)}</p>
+                ` : ''}
+
+                <!-- Active Order Status Quick-Tracker Banner -->
+                ${activeTrackedOrders.length > 0 ? `
+                  <div class="space-y-2">
+                    ${activeTrackedOrders.map((o) => {
+                      const st = STATUS_META[o.status] || STATUS_META.Pending;
+                      return `
+                        <button type="button" data-open-order-tracker="${escapeHtml(o.id)}"
+                          class="w-full p-3.5 rounded-2xl bg-slate-900 text-white flex items-center justify-between gap-3 shadow-md hover:bg-slate-800 transition text-left">
+                          <div class="flex items-center gap-3 min-w-0">
+                            <span class="w-2.5 h-2.5 rounded-full ${st.dot} animate-pulse shrink-0"></span>
+                            <div class="min-w-0">
+                              <p class="text-xs font-bold text-slate-300">Order #${escapeHtml(o.orderNumber)} · Table ${escapeHtml(o.tableNumber)}</p>
+                              <p class="text-sm font-extrabold truncate">Status: ${st.label}</p>
+                            </div>
+                          </div>
+                          <span class="text-xs font-bold text-brand-400 shrink-0">Track →</span>
+                        </button>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : ''}
+
+                <!-- Empty Menu State -->
+                ${visibleItems.length === 0 ? `
+                  <div class="bg-white rounded-3xl border border-dashed border-slate-300 p-10 text-center">
+                    <p class="text-base font-bold text-slate-800">No items available right now</p>
+                    <p class="mt-1 text-sm text-slate-500">The restaurant hasn't published any available dishes in this category yet.</p>
+                  </div>
+                ` : `
+                  <!-- Mobile-First Menu Item Cards -->
+                  <div class="space-y-3.5">
+                    ${visibleItems.map((item) => {
+                      const qty = this.cart[item.id] || 0;
+                      return `
+                        <div class="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-3.5 sm:p-4 flex gap-3.5 items-stretch">
+                          ${item.imageUrl ? `
+                            <div class="w-24 h-24 sm:w-28 sm:h-28 rounded-xl bg-slate-100 border border-slate-100 overflow-hidden shrink-0">
+                              <img src="${escapeHtml(item.imageUrl)}" alt="${escapeHtml(item.name)}"
+                                class="w-full h-full object-cover"
+                                onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
+                              <div style="display:none" class="w-full h-full items-center justify-center bg-orange-50 text-brand-400">
+                                <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"/></svg>
+                              </div>
+                            </div>
+                          ` : ''}
+
+                          <div class="flex-1 min-w-0 flex flex-col justify-between">
+                            <div>
+                              <h3 class="font-bold text-slate-900 text-base leading-snug">${escapeHtml(item.name)}</h3>
+                              ${item.description ? `<p class="mt-1 text-xs text-slate-500 leading-relaxed line-clamp-2">${escapeHtml(item.description)}</p>` : ''}
+                            </div>
+
+                            <div class="mt-3 flex items-center justify-between gap-2">
+                              <span class="text-base font-extrabold text-slate-900 tabular-nums">${formatPrice(item.price, cur)}</span>
+
+                              ${qty === 0 ? `
+                                <button type="button" data-cart-add="${escapeHtml(item.id)}"
+                                  class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 active:scale-95 text-white text-xs font-bold shadow-xs transition">
+                                  + Add to Cart
+                                </button>
+                              ` : `
+                                <div class="inline-flex items-center rounded-xl bg-slate-100 border border-slate-200 p-0.5">
+                                  <button type="button" data-cart-dec="${escapeHtml(item.id)}" aria-label="Decrease quantity"
+                                    class="w-8 h-8 rounded-lg bg-white text-slate-800 font-bold text-base flex items-center justify-center shadow-2xs active:scale-95">−</button>
+                                  <span class="w-8 text-center text-sm font-extrabold text-slate-900 tabular-nums">${qty}</span>
+                                  <button type="button" data-cart-add="${escapeHtml(item.id)}" aria-label="Increase quantity"
+                                    class="w-8 h-8 rounded-lg bg-brand-600 text-white font-bold text-base flex items-center justify-center shadow-2xs active:scale-95">+</button>
+                                </div>
+                              `}
+                            </div>
+                          </div>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                `}
+
+                <!-- Past Orders Link (if customer has completed orders in this session) -->
+                ${this.myOrders.length > 0 && activeTrackedOrders.length === 0 ? `
+                  <div class="pt-2 text-center">
+                    <button type="button" data-open-order-tracker="${escapeHtml(this.myOrders[0].id)}" class="text-xs font-semibold text-brand-600 hover:text-brand-700">
+                      View Last Order (#${escapeHtml(this.myOrders[0].orderNumber)}) →
+                    </button>
+                  </div>
+                ` : ''}
+              </main>
+
+              <!-- Floating Cart Bar -->
+              ${cartStats.count > 0 && !this.cartDrawerOpen ? `
+                <div class="fixed bottom-4 inset-x-4 z-40 max-w-2xl mx-auto">
+                  <button type="button" id="cust-open-cart-btn"
+                    class="w-full py-3.5 px-5 rounded-2xl bg-brand-600 hover:bg-brand-700 active:scale-[0.99] text-white shadow-xl shadow-brand-600/30 flex items-center justify-between transition">
+                    <div class="flex items-center gap-3">
+                      <span class="w-7 h-7 rounded-lg bg-white/20 font-extrabold text-sm flex items-center justify-center tabular-nums">${cartStats.count}</span>
+                      <span class="font-bold text-sm">View Your Cart</span>
+                    </div>
+                    <span class="font-extrabold text-base tabular-nums">${formatPrice(cartStats.total, cur)}</span>
+                  </button>
+                </div>
+              ` : ''}
+
+              <!-- Slide-Up Cart & Checkout Drawer -->
+              ${this.cartDrawerOpen ? this.renderCartDrawerHtml(cartStats, cur, isConnected) : ''}
+            </div>
+          `;
+
+          // Wire Menu Listeners
+          document.getElementById('cust-table-pill').addEventListener('click', () => this.openTableModal(true));
+
+          const inlineReconn = document.getElementById('cust-inline-reconnect');
+          if (inlineReconn) inlineReconn.addEventListener('click', () => this.connectToRestaurant());
+
+          app.querySelectorAll('[data-cust-cat]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              this.selectedCategory = btn.getAttribute('data-cust-cat');
+              this.render();
+            });
+          });
+
+          app.querySelectorAll('[data-cart-add]').forEach((btn) => {
+            btn.addEventListener('click', () => this.adjustCart(btn.getAttribute('data-cart-add'), 1));
+          });
+
+          app.querySelectorAll('[data-cart-dec]').forEach((btn) => {
+            btn.addEventListener('click', () => this.adjustCart(btn.getAttribute('data-cart-dec'), -1));
+          });
+
+          app.querySelectorAll('[data-open-order-tracker]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              this.viewingOrderId = btn.getAttribute('data-open-order-tracker');
+              this.render();
+            });
+          });
+
+          const openCartBtn = document.getElementById('cust-open-cart-btn');
+          if (openCartBtn) {
+            openCartBtn.addEventListener('click', () => {
+              this.cartDrawerOpen = true;
+              this.render();
+            });
+          }
+
+          // Wire Drawer Listeners when open
+          if (this.cartDrawerOpen) {
+            const backdrop = document.getElementById('cart-drawer-backdrop');
+            if (backdrop) {
+              backdrop.addEventListener('click', (e) => {
+                if (e.target === backdrop) {
+                  this.cartDrawerOpen = false;
+                  this.render();
+                }
+              });
+            }
+            const closeBtn = document.getElementById('cart-drawer-close');
+            if (closeBtn) {
+              closeBtn.addEventListener('click', () => {
+                this.cartDrawerOpen = false;
+                this.render();
+              });
+            }
+            const editTableBtn = document.getElementById('cart-edit-table');
+            if (editTableBtn) {
+              editTableBtn.addEventListener('click', () => this.openTableModal(true));
+            }
+            const notesInput = document.getElementById('cart-notes-input');
+            if (notesInput) {
+              notesInput.addEventListener('input', (e) => {
+                this.notes = e.target.value;
+              });
+            }
+            const placeBtn = document.getElementById('cart-place-order-btn');
+            if (placeBtn) {
+              placeBtn.addEventListener('click', () => this.placeOrder());
+            }
+          }
+        }
+
+        renderCartDrawerHtml(cartStats, cur, isConnected) {
+          return `
+            <div id="cart-drawer-backdrop" class="fixed inset-0 z-40 bg-slate-900/60 backdrop-blur-xs flex items-end justify-center">
+              <div class="w-full max-w-2xl bg-white rounded-t-3xl shadow-2xl max-h-[88vh] flex flex-col animate-slide-up overflow-hidden">
+                <!-- Drawer Header -->
+                <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+                  <div>
+                    <h2 class="text-lg font-extrabold text-slate-900">Your Order</h2>
+                    <button type="button" id="cart-edit-table" class="text-xs font-semibold text-brand-600 hover:text-brand-700 mt-0.5">
+                      ${this.tableNumber ? 'Delivering to Table ' + this.tableNumber + ' · Change' : 'Select Table Number'}
+                    </button>
+                  </div>
+                  <button type="button" id="cart-drawer-close" class="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                  </button>
+                </div>
+
+                <!-- Drawer Items + Notes -->
+                <div class="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+                  <div class="divide-y divide-slate-100">
+                    ${cartStats.entries.map(({ item, qty, lineTotal }) => `
+                      <div class="py-3 flex items-center justify-between gap-3">
+                        <div class="min-w-0 flex-1">
+                          <p class="font-bold text-slate-900 text-sm truncate">${escapeHtml(item.name)}</p>
+                          <p class="text-xs text-slate-500 mt-0.5 tabular-nums">${formatPrice(item.price, cur)} each</p>
+                        </div>
+                        <div class="flex items-center gap-3 shrink-0">
+                          <div class="inline-flex items-center rounded-xl bg-slate-100 border border-slate-200 p-0.5">
+                            <button type="button" data-cart-dec="${escapeHtml(item.id)}" class="w-7 h-7 rounded-lg bg-white text-slate-800 font-bold flex items-center justify-center">−</button>
+                            <span class="w-7 text-center text-xs font-extrabold tabular-nums">${qty}</span>
+                            <button type="button" data-cart-add="${escapeHtml(item.id)}" class="w-7 h-7 rounded-lg bg-brand-600 text-white font-bold flex items-center justify-center">+</button>
+                          </div>
+                          <span class="w-16 text-right text-sm font-extrabold text-slate-900 tabular-nums">${formatPrice(lineTotal, cur)}</span>
+                        </div>
+                      </div>
+                    `).join('')}
+                  </div>
+
+                  <div class="pt-2">
+                    <label for="cart-notes-input" class="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                      Special Instructions / Allergies (Optional)
+                    </label>
+                    <textarea id="cart-notes-input" rows="2" maxlength="400" placeholder="e.g. No onions, sauce on the side, extra napkins..."
+                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-100 outline-none text-sm resize-none">${escapeHtml(this.notes)}</textarea>
+                  </div>
+                </div>
+
+                <!-- Drawer Footer -->
+                <div class="p-5 border-t border-slate-100 bg-slate-50">
+                  <div class="flex items-center justify-between mb-4">
+                    <span class="text-sm font-semibold text-slate-600">Total (${cartStats.count} ${cartStats.count === 1 ? 'item' : 'items'})</span>
+                    <span class="text-2xl font-extrabold text-slate-900 tabular-nums">${formatPrice(cartStats.total, cur)}</span>
+                  </div>
+                  <button type="button" id="cart-place-order-btn" ${this.placingOrder || !isConnected ? 'disabled' : ''}
+                    class="w-full py-4 px-5 rounded-2xl bg-brand-600 hover:bg-brand-700 disabled:bg-slate-400 text-white font-extrabold text-base shadow-lg shadow-brand-600/25 transition flex items-center justify-center gap-2">
+                    ${this.placingOrder
+                      ? '<span class="w-5 h-5 border-2 border-white/40 border-t-white rounded-full animate-spin"></span> Sending to Kitchen...'
+                      : (!isConnected ? 'Disconnected — Reconnect to Order' : 'Place Order · ' + formatPrice(cartStats.total, cur))}
+                  </button>
+                </div>
+              </div>
+            </div>
+          `;
+        }
+
+        /* ---------------- Customer Order Confirmation & Live Status View ---------------- */
+
+        renderOrderTrackingView(app) {
+          const order = this.myOrders.find((o) => o.id === this.viewingOrderId) || this.myOrders[0];
+          if (!order) {
+            this.viewingOrderId = null;
+            this.render();
+            return;
+          }
+
+          const cur = (this.shop && this.shop.currency) || '$';
+          const statusIndex = Math.max(0, ORDER_STATUSES.indexOf(order.status));
+          const meta = STATUS_META[order.status] || STATUS_META.Pending;
+          const isConnected = this.connStatus === 'connected';
+
+          app.innerHTML = `
+            <div class="min-h-screen bg-slate-50 pb-12">
+              <header class="sticky top-0 z-20 bg-white/95 backdrop-blur-md border-b border-slate-200">
+                <div class="max-w-xl mx-auto px-4 py-3.5 flex items-center justify-between">
+                  <button type="button" id="track-back-menu" class="inline-flex items-center gap-1.5 text-sm font-bold text-slate-700 hover:text-slate-900">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M15 19l-7-7 7-7"/></svg>
+                    Menu
+                  </button>
+                  <span class="text-sm font-extrabold text-slate-900">${escapeHtml(this.shop.name)}</span>
+                  <span class="inline-flex items-center gap-1.5 text-xs font-semibold ${isConnected ? 'text-emerald-700' : 'text-rose-600'}">
+                    <span class="w-2 h-2 rounded-full ${isConnected ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'}"></span>
+                    ${isConnected ? 'Live' : 'Offline'}
+                  </span>
+                </div>
+              </header>
+
+              <main class="max-w-xl mx-auto px-4 pt-6 space-y-5">
+                <!-- Confirmation Hero Card -->
+                <div class="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 text-center">
+                  <div class="w-16 h-16 mx-auto rounded-2xl flex items-center justify-center mb-4 ${order.status === 'Ready' || order.status === 'Completed' ? 'bg-emerald-100 text-emerald-600' : 'bg-brand-100 text-brand-600'}">
+                    <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M5 13l4 4L19 7"/>
+                    </svg>
+                  </div>
+
+                  <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-slate-100 text-slate-700 text-xs font-bold mb-2">
+                    <span>Order #${escapeHtml(order.orderNumber)}</span>
+                    <span>·</span>
+                    <span>Table ${escapeHtml(order.tableNumber)}</span>
+                  </div>
+
+                  <h1 class="text-2xl font-extrabold text-slate-900">${meta.customerTitle}</h1>
+                  <p class="mt-1.5 text-sm text-slate-600 max-w-sm mx-auto leading-relaxed">${meta.customerDesc}</p>
+
+                  <!-- Live 4-Step Progress Bar -->
+                  <div class="mt-7">
+                    <div class="grid grid-cols-4 gap-1.5 relative">
+                      ${ORDER_STATUSES.map((step, idx) => {
+                        const done = idx <= statusIndex;
+                        const current = idx === statusIndex;
+                        return `
+                          <div class="flex flex-col items-center">
+                            <div class="w-8 h-8 rounded-full flex items-center justify-center text-xs font-extrabold transition-all ${done ? 'bg-brand-600 text-white shadow-sm' : 'bg-slate-100 text-slate-400'} ${current ? 'ring-4 ring-brand-100 scale-105' : ''}">
+                              ${done ? '✓' : idx + 1}
+                            </div>
+                            <span class="mt-2 text-[11px] font-bold ${done ? 'text-slate-900' : 'text-slate-400'}">${step}</span>
+                          </div>
+                        `;
+                      }).join('')}
+                    </div>
+                  </div>
+
+                  ${!isConnected ? `
+                    <div class="mt-5 p-3 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-between text-xs text-rose-800">
+                      <span>Reconnecting for live updates...</span>
+                      <button type="button" id="track-reconnect-btn" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-bold">Retry</button>
+                    </div>
+                  ` : ''}
+                </div>
+
+                <!-- Receipt Details -->
+                <div class="bg-white rounded-3xl border border-slate-200 shadow-sm p-6">
+                  <div class="flex items-center justify-between pb-3 border-b border-slate-100">
+                    <h2 class="text-sm font-bold uppercase tracking-wider text-slate-500">Order Summary</h2>
+                    <span class="text-xs text-slate-500">${formatTimestamp(order.createdAt)}</span>
+                  </div>
+
+                  <ul class="py-3 space-y-2.5">
+                    ${(order.items || []).map((item) => `
+                      <li class="flex items-center justify-between gap-2 text-sm">
+                        <div class="flex items-center gap-2 min-w-0">
+                          <span class="px-1.5 py-0.5 rounded bg-slate-100 font-bold text-xs text-slate-700 tabular-nums">${escapeHtml(item.qty)}×</span>
+                          <span class="font-medium text-slate-800 truncate">${escapeHtml(item.name)}</span>
+                        </div>
+                        <span class="font-bold text-slate-900 tabular-nums shrink-0">${formatPrice(item.lineTotal || (item.price * item.qty), cur)}</span>
+                      </li>
+                    `).join('')}
+                  </ul>
+
+                  ${order.notes ? `
+                    <div class="my-2 p-3 rounded-xl bg-amber-50 border border-amber-200/70 text-xs text-amber-900">
+                      <span class="font-bold block mb-0.5">Your Notes:</span>
+                      ${escapeHtml(order.notes)}
+                    </div>
+                  ` : ''}
+
+                  <div class="pt-3 mt-2 border-t border-slate-100 flex items-center justify-between">
+                    <span class="text-sm font-bold text-slate-700">Total</span>
+                    <span class="text-xl font-extrabold text-slate-900 tabular-nums">${formatPrice(order.total, cur)}</span>
+                  </div>
+                </div>
+
+                <button type="button" id="track-order-more-btn" class="w-full py-3.5 px-5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm transition shadow-sm">
+                  Order More Items
+                </button>
+              </main>
+            </div>
+          `;
+
+          const backToMenu = () => {
+            this.viewingOrderId = null;
+            this.render();
+          };
+          document.getElementById('track-back-menu').addEventListener('click', backToMenu);
+          document.getElementById('track-order-more-btn').addEventListener('click', backToMenu);
+
+          const reconnBtn = document.getElementById('track-reconnect-btn');
+          if (reconnBtn) reconnBtn.addEventListener('click', () => this.connectToRestaurant());
+        }
+      }
+
+      /* ============================================================================
+         9. APPLICATION BOOTSTRAP
+         ============================================================================ */
+
+      window.addEventListener('DOMContentLoaded', () => {
+        mountRoute(parseUrlRoute());
+      });
+
+    })();
+  </script>
+</body>
+</html>
